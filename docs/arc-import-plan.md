@@ -1,6 +1,6 @@
 # Arc import update
 
-Status: Native import verification in progress.
+Status: Verified through native Settings.
 
 ## Goal
 
@@ -39,6 +39,10 @@ The previous manual migration is reference material for Arc's actual file format
 - The product flow works through native Settings, not just a test-only entry point. The imported session survives relaunch. Arc source files remain unchanged by the importer.
 - Existing tests and the release app build pass. Legal notices remain included in the bundle.
 
-## Verification in progress
+## Verification completed
 
-Compare the source and destination by profile. Check repeat imports and relaunch persistence separately. Record any permission prompts, unsupported formats and storage limits without publishing the source inventory.
+Native Settings checks covered multiple profiles, shared identities, sidebar order, folders, favourites, archives and history. Repeating the import preserved existing destination data and avoided duplicate visits. Imported items and profile mappings survived relaunch.
+
+The password manager verified scoped credentials after import, repeat import and restart. The encrypted vault remained unchanged on repeat. Tests covered a single Keychain lookup, denied access, legacy records, custom ports, empty usernames and tamper detection.
+
+WebKit checks compared supported cookies and local storage with the source and preserved conflicting destination values. Session cookies expired on quit. The importer reported unsupported records and quota limits. Verification also covered addresses, downloads, search settings, interrupted imports and source immutability.
