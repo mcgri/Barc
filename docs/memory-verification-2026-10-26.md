@@ -61,3 +61,4 @@ Validation of this follow-up:
 - Eight added tests cover untouched rich text, application hydration, view-only focus, custom events, pre-edit baselines, reverting choices, unsaved deletions and automatic sleep at both configured deadlines. Parameterized cases cover input, textarea and rich-editor deletions separately.
 - The full run exercised 2,467 tests in 391 suites. 2,466 passed; the previously observed scroll-restoration timing case failed. An isolated rerun passed all seven memory integration and real one-minute scheduler tests, including scroll restoration.
 - The optimized local app built successfully and passed strict signature verification.
+- Eligible pages slept after a profile switch. Returning restored the selected page and left other pages asleep.
