@@ -38,3 +38,7 @@ The fixes preserve drafts by keeping protected documents live. They do not seria
 - After the final standalone-app and viewport corrections, all 37 targeted tests in eight suites passed in 21.375 seconds. This includes the six memory integration tests, authenticated scroll restoration and all new retention/input/navigation cases.
 - The earlier scroll failure also reproduced in isolation, so it was corrected rather than treated as a scheduling-only failure. Temporary scroll probes were removed.
 - Both window and embedded Performance presentations were rendered with a disposable auxiliary-memory fixture and checked for readable attribution.
+
+## Local verification
+
+The signed build preserved the saved workspace across restart. Eligible pages slept after switching profiles and restored on demand.
