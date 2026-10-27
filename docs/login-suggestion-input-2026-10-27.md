@@ -20,3 +20,9 @@ Each lookup has a document/request token. Editing, leaving the field or leaving 
 - Thirteen saved-login tests passed in 1.411 seconds. They include actual WebKit text entry with saved-account suggestions visible, click and keyboard selection, ordinary Return behavior, cancellation and window-close cleanup, delayed reader cancellation, stale replies after editing/field changes/window blur, two-step sign-in and bridge isolation.
 - Twenty-four related password, vault, sync, form-fill and context-menu tests passed separately.
 - The panel was rendered with fictional accounts and checked for readable labels and visible account rows. No real credentials were used for these fixtures.
+
+## Local installation
+
+The installed build passed signature checks and preserved the saved workspace across restart.
+
+A live check in the installed browser used a disposable local email form. Clicking the field kept it focused, no empty-result menu appeared, and the complete fictional address typed into the field successfully. The test text was cleared without submitting the form. The temporary tab and local server were closed, and the previous user page was restored.
