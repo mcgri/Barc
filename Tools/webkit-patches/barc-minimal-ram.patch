@@ -336,6 +336,37 @@ index 1737c5db8d..e867b71ef0 100644
  };
  
  inline IOSurfacePbuffer::IOSurfacePbuffer(std::unique_ptr<IOSurface>&& surface, void* pbuffer)
+diff --git a/Source/WebCore/rendering/RenderGrid.cpp b/Source/WebCore/rendering/RenderGrid.cpp
+index 4a067e752a..3dd7beb4be 100644
+--- a/Source/WebCore/rendering/RenderGrid.cpp
++++ b/Source/WebCore/rendering/RenderGrid.cpp
+@@ -70,6 +70,12 @@ RenderGrid::RenderGrid(Element& element, UniqueRef<Style::ComputedStyle>&& style
+ 
+ RenderGrid::~RenderGrid() = default;
+ 
++void RenderGrid::willBeDestroyed()
++{
++    m_gridLayout = { };
++    RenderBlock::willBeDestroyed();
++}
++
+ bool RenderGrid::isExtrinsicallySized() const
+ {
+     auto& gridStyle = style();
+diff --git a/Source/WebCore/rendering/RenderGrid.h b/Source/WebCore/rendering/RenderGrid.h
+index caf87cfe65..5ba12e5358 100644
+--- a/Source/WebCore/rendering/RenderGrid.h
++++ b/Source/WebCore/rendering/RenderGrid.h
+@@ -177,6 +177,9 @@ public:
+ 
+     LayoutRange gridAreaRangeForOutOfFlow(const RenderBox&, Style::GridTrackSizingDirection) const;
+ 
++protected:
++    void willBeDestroyed() override;
++
+ private:
+     friend class GridTrackSizingAlgorithm;
+     friend class GridTrackSizingAlgorithmStrategy;
 diff --git a/Source/WebKit/GPUProcess/GPUProcess.cpp b/Source/WebKit/GPUProcess/GPUProcess.cpp
 index 68b11466b1..a65812e077 100644
 --- a/Source/WebKit/GPUProcess/GPUProcess.cpp
