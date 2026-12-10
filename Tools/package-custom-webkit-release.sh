@@ -52,7 +52,7 @@ ln -s /Applications "$stage/Applications"
 cat > "$stage/INSTALL.txt" <<INSTALL
 Barc $version (Apple Silicon, Custom WebKit + RustCore)
 
-Requires macOS 15+ on Apple Silicon (arm64).
+Requires macOS 26.5 or later on Apple Silicon (arm64).
 Drag Barc.app onto Applications, then open Barc from Applications.
 
 Includes:
