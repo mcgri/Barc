@@ -205,7 +205,7 @@ struct RustCoreAndStateStoreTests {
         try await Task.sleep(for: .milliseconds(150))
         #expect(await PageHibernationGuard.shared.permitsHibernation(of: wv2) == true)
 
-        PageHibernationGuard.shared.markImportedFile(in: wv2)
+        PageHibernationGuard.shared.markImportedFiles([URL(filePath: "/nonexistent/project.json")], in: wv2)
         _ = try await wv2.evaluateJavaScript("history.pushState({}, '', '?mode=EDIT&step=2'); true;")
         #expect(await PageHibernationGuard.shared.permitsHibernation(of: wv2) == false)
     }

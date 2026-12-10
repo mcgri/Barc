@@ -24,6 +24,10 @@ Form detection keeps edit state in memory and sends activity and protection code
 
 A submit event alone does not prove an editor saved its draft. An initially empty composer that is cleared, or a form choice returned to its pre-edit state, can qualify again without navigation. Unfinished and detached drafts, unsaved deletions and uncertain editor state remain protected. A site that changes an editor solely through scripts without delivering editing events cannot be distinguished from a site loading saved data; the existing Keep Awake and per-site rules are available for these applications.
 
+A file added to a page by picking, dropping or pasting keeps the tab awake until Barc sees it upload and the page has been quiet for 30 seconds. Text pasted into an ordinary editor is treated as a draft, not as a file. Uploads made by web workers, beacons or WebSockets cannot be seen, so those tabs stay awake.
+
+When a hidden tab stays awake for more than 15 minutes and uses more than 300 MB, Barc shows a notice with a Sleep button. Sleeping from that notice asks for confirmation first. The same tab is not mentioned again for six hours.
+
 ## Sleeping and waking
 
 Hibernation releases a page's live web view while retaining its sidebar entry and WebKit interaction state. It also captures scroll coordinates as a fallback for interaction state that has not yet caught up with a recent scroll. That fallback is restored only to the matching document URL. Changing profile identity clears both kinds of restoration state.

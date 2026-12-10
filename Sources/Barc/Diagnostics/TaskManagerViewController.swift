@@ -904,8 +904,12 @@ final class TaskManagerViewController: NSViewController {
     }
 
     @objc private func suspendSelectedTab() {
-        tab(for: selectedUsage)?.unload()
-        refreshMetrics()
+        guard let tab = tab(for: selectedUsage) else { return }
+        Task { [weak self, session] in
+            // The visible tab is only slept from here, on an explicit request.
+            if !(await session.sleepNow(tab)) { tab.unload() }
+            self?.refreshMetrics()
+        }
     }
 
     @objc private func reloadSelectedTab() {

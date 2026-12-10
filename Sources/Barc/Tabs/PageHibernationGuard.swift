@@ -24,16 +24,77 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         var viewport: PageViewport?
         var realtimeFrames: Set<String> = []
         var busyWorkFrames: Set<String> = []
-        /// Host + main-frame document token where the user picked a local file
-        /// via `NSOpenPanel`; survives SPA `history.pushState`/`replaceState`
-        /// URL changes and cleared/unmounted `<input type="file">` elements,
-        /// clearing only on a real new document load or cross-host navigation.
+        /// Local files the person gave this page whose contents have not been
+        /// seen to leave it; see `ImportedFiles`.
+        var imports: [ImportedFiles] = []
+        /// Every file given to this document so far went to its server, so one
+        /// still listed in an `<input type="file">` is no longer at risk.
+        var importsUploaded = false
+        /// When the last upload finished; the next chunk may be about to start.
+        var lastUploadAt: TimeInterval = 0
+        /// Host + main-frame document token the imports belong to. They
+        /// survive SPA `history.pushState`/`replaceState` URL changes and
+        /// cleared/unmounted `<input type="file">` elements, and go with a real
+        /// new document load or cross-host navigation.
         var importedFileHost: String?
         var importedMainToken: String?
         var protection = "Waiting for page safety check"
         /// Which field or request the refusal is about, for the measurement log.
         var protectionDetail = ""
     }
+
+    /// One selection, drop or paste of local content. A page often reads a file
+    /// into memory and clears its input, so nothing in the document shows that
+    /// closing it would lose the file. Watching the page's requests does: once
+    /// the content has been sent and accepted, the server has it. Holding the
+    /// page for as long as the document lived kept Flow, TikTok and Gmail awake
+    /// for days at around a gigabyte each.
+    struct ImportedFiles {
+        /// Smaller files are recognised by their exact size. A page's own
+        /// reports are often a few kilobytes, so "something about as big was
+        /// sent" would prove nothing. Above this, a request large enough to be
+        /// an upload counts, since pages resize or re-encode what they send.
+        static let uploadSize = 65_536
+        /// The document entry that reported it, or nil for Barc's own picker.
+        let frame: String?
+        private(set) var smallFiles: [Int]
+        private(set) var largeFiles: Int
+        private var sent = 0
+
+        /// A nil size is unknown (a folder) and counts as a large file.
+        init(frame: String?, sizes: [Int?]) {
+            self.frame = frame
+            let known: [Int?] = sizes.isEmpty ? [nil] : sizes
+            smallFiles = known.compactMap { $0 }.filter { $0 > 0 && $0 < Self.uploadSize }
+            largeFiles = known.count { ($0 ?? Self.uploadSize) >= Self.uploadSize }
+        }
+
+        var isUploaded: Bool { smallFiles.isEmpty && sent >= largeFiles * Self.uploadSize }
+
+        /// A request that carried `size` bytes in all, with `files` the sizes
+        /// of the whole files or buffers in its body. Returns whether it looked
+        /// like part of an upload: pages also send small binary reports every
+        /// few seconds for as long as they are open, and those say nothing.
+        @discardableResult
+        mutating func requestFinished(size: Int, files: [Int], succeeded: Bool) -> Bool {
+            var counted = size >= Self.uploadSize
+            if succeeded {
+                for file in files {
+                    if let index = smallFiles.firstIndex(of: file) { smallFiles.remove(at: index); counted = true }
+                }
+                if size >= Self.uploadSize { sent += size }
+            } else if size >= Self.uploadSize {
+                // One failed chunk leaves the server with part of a file.
+                sent = 0
+            }
+            return counted
+        }
+    }
+
+    /// How long after an upload the page must stay quiet before it counts as
+    /// finished: a large file goes in chunks, with a gap between requests.
+    var uploadSettleTime: TimeInterval = 30
+
     private struct Frame {
         let kind: String
         let info: WKFrameInfo
@@ -84,10 +145,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
             page.realtimeFrames = page.realtimeFrames.filter { !$0.hasPrefix(name) }
             page.busyWorkFrames = page.busyWorkFrames.filter { !$0.hasPrefix(name) }
             page.overflow = false
-            if name == "barcDraftGuard" {
-                page.importedFileHost = nil
-                page.importedMainToken = nil
-            }
+            if name == "barcDraftGuard" { Self.forgetImports(page) }
         } else if event == "register", let frame = Self.frameID(message.frameInfo) {
             // A child frame has a new document. Its old document says "gone"
             // on pagehide, but that message can be lost (a process swap, a
@@ -98,6 +156,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
                 page.frames[stale] = nil
                 page.realtimeFrames.remove(stale)
                 page.busyWorkFrames.remove(stale)
+                page.imports.removeAll { $0.frame == stale }
             }
         }
         page.activityRevision += 1
@@ -111,6 +170,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
             page.frames[key] = nil
             page.realtimeFrames.remove(key)
             page.busyWorkFrames.remove(key)
+            page.imports.removeAll { $0.frame == key }
             return
         }
         guard page.frames.count < 256 || page.frames[key] != nil else { page.overflow = true; return }
@@ -122,19 +182,60 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         }
         page.frames[key] = Frame(kind: name, info: message.frameInfo, token: token,
                                 world: name == "barcDraftGuard" ? .defaultClient : .page)
+        if name == "barcDraftGuard", event == "import" {
+            let sizes = (body["files"] as? [Any] ?? []).prefix(256).map { Self.byteCount($0) }
+            recordImport(ImportedFiles(frame: key, sizes: sizes), in: view, page: page)
+        } else if name == "barcWorkGuard", let size = Self.byteCount(body["sent"]), !page.imports.isEmpty {
+            let files = (body["files"] as? [Any] ?? []).prefix(256).compactMap { Self.byteCount($0) }
+            let succeeded = body["ok"] as? Bool == true
+            for index in page.imports.indices where page.imports[index].requestFinished(size: size, files: files, succeeded: succeeded) {
+                page.lastUploadAt = ProcessInfo.processInfo.systemUptime
+            }
+        }
     }
 
-    func markImportedFile(in view: WKWebView) {
+    private static func byteCount(_ value: Any?) -> Int? {
+        guard let number = (value as? NSNumber)?.doubleValue, number.isFinite, number >= 0, number < 1e12 else { return nil }
+        return Int(number)
+    }
+
+    /// Files handed to the page by Barc's own picker. The page's script cannot
+    /// report these itself when their input is not in the document.
+    func markImportedFiles(_ urls: [URL], in view: WKWebView) {
         let page: Page
         if let existing = pages.object(forKey: view) { page = existing }
         else { page = Page(); pages.setObject(page, forKey: view) }
+        let sizes = urls.map { url -> Int? in
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            return values?.isRegularFile == true ? values?.fileSize : nil
+        }
+        recordImport(ImportedFiles(frame: nil, sizes: sizes), in: view, page: page)
+    }
+
+    private func recordImport(_ files: ImportedFiles, in view: WKWebView, page: Page) {
+        page.imports.append(files)
+        page.importsUploaded = false
         page.importedFileHost = view.url?.host()?.lowercased() ?? ""
         page.importedMainToken = page.mainTokens["barcDraftGuard"]
         page.activityRevision += 1
         page.approvedRevision = nil
-        page.protection = "Imported local file in page"
+        page.protection = Self.importedFileReason
         page.protectionDetail = view.url?.host() ?? ""
     }
+
+    private static func forgetImports(_ page: Page) {
+        page.imports = []
+        page.importsUploaded = false
+        page.importedFileHost = nil
+        page.importedMainToken = nil
+    }
+
+    static let importedFileReason = "A file added to this page may not be saved"
+    /// Something going on in the page, rather than something held by it, so
+    /// not worth telling the person their tab is stuck awake.
+    static let activityReasons: Set<String> = [
+        "Call or screen sharing in progress", "Media is playing", "Camera or microphone is in use", "Page is still loading"
+    ]
 
     func hasRealtimeActivity(in view:WKWebView) -> Bool {
         guard let page = pages.object(forKey:view) else { return false }
@@ -161,22 +262,25 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         pages.object(forKey: view)?.protectionDetail ?? ""
     }
 
-    /// An earlier member of a split can change while another is inspected.
-    /// Call immediately before retiring the group, without another suspension.
-    private static func hasActiveImportedFile(_ page: Page, in view: WKWebView) -> Bool {
-        guard let importedHost = page.importedFileHost else { return false }
+    /// Whether the page holds a file that may exist nowhere else.
+    private func hasUnsavedImport(_ page: Page, in view: WKWebView) -> Bool {
+        guard !page.imports.isEmpty, let importedHost = page.importedFileHost else { return false }
         let currentHost = view.url?.host()?.lowercased() ?? ""
         let sameHost = importedHost.isEmpty || currentHost == importedHost
         let sameDoc = page.importedMainToken == nil || page.mainTokens["barcDraftGuard"] == page.importedMainToken
-        if sameHost && sameDoc { return true }
-        page.importedFileHost = nil
-        page.importedMainToken = nil
+        guard sameHost && sameDoc else { Self.forgetImports(page); return false }
+        guard page.imports.allSatisfy(\.isUploaded),
+              ProcessInfo.processInfo.systemUptime - page.lastUploadAt >= uploadSettleTime else { return true }
+        page.imports = []
+        page.importsUploaded = true
         return false
     }
 
+    /// An earlier member of a split can change while another is inspected.
+    /// Call immediately before retiring the group, without another suspension.
     func hasCurrentApproval(for view: WKWebView) -> Bool {
         guard let page = pages.object(forKey: view), let approved = page.approvedRevision else { return false }
-        if Self.hasActiveImportedFile(page, in: view) { return false }
+        if hasUnsavedImport(page, in: view) { return false }
         return approved == page.activityRevision && page.busyWorkFrames.isEmpty && !page.overflow
             && Self.nativeActivityAllowsSleep(view)
     }
@@ -192,8 +296,8 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         page.approvedRevision = nil
         page.protection = "Waiting for complete frame safety check"
         page.protectionDetail = ""
-        if Self.hasActiveImportedFile(page, in: view) {
-            page.protection = "Imported local file in page"
+        if hasUnsavedImport(page, in: view) {
+            page.protection = Self.importedFileReason
             page.protectionDetail = view.url?.host() ?? ""
             return false
         }
@@ -208,7 +312,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         for frame in frames {
             guard !Task.isCancelled else { return false }
             let token = WebNotificationCentre.javaScriptString(frame.token)
-            let script = "({stale: !(window.__barcHibernation && window.__barcHibernation.token === \(token)), safe: !!(window.__barcHibernation && window.__barcHibernation.token === \(token) && window.__barcHibernation.isSafe()), reason: window.__barcHibernation && window.__barcHibernation.reason, children: document.querySelectorAll('iframe, frame').length, url: location.href, x: scrollX, y: scrollY, detail: window.__barcHibernation && window.__barcHibernation.detail})"
+            let script = "({stale: !(window.__barcHibernation && window.__barcHibernation.token === \(token)), safe: !!(window.__barcHibernation && window.__barcHibernation.token === \(token) && window.__barcHibernation.isSafe(\(page.importsUploaded))), reason: window.__barcHibernation && window.__barcHibernation.reason, children: document.querySelectorAll('iframe, frame').length, url: location.href, x: scrollX, y: scrollY, detail: window.__barcHibernation && window.__barcHibernation.detail})"
             guard let inspection = await inspect(script, frame: frame, in: view) else {
                 page.protection = frame.info.isMainFrame ? "Page did not answer the safety check" : "A frame did not answer the safety check (\(frame.info.securityOrigin.host))"
                 return false
@@ -451,9 +555,12 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
       const token = globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Math.random()) + Date.now();
       const edited = new Set(), defaults = new WeakMap();
       let unknownEdit = false;
-      let importedFile = false;
-      let importedReason = '';
-      const report = event => bridge.postMessage({token, event});
+      // Content only the page's own memory holds, with no field to look at.
+      let heldInMemory = '';
+      const report = (event, extra) => bridge.postMessage({token, event, ...extra});
+      // Only sizes cross the bridge. Barc stops protecting the files once the
+      // page has sent them somewhere.
+      const reportImport = files => report('import', {files: Array.from(files || [], file => file.size).slice(0, 256)});
       // Read the real target inside open shadow roots: at the document a
       // component's own text field is retargeted to its host element, which
       // is not an editor and would otherwise make every keystroke "unknown".
@@ -526,9 +633,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         if (editor && editor.tagName === 'INPUT' && editor.type === 'file' && editor.files && editor.files.length) {
           // Web editors (Google Flow, Figma, JSON tools) often read a chosen
           // file into JS memory and immediately clear or unmount `<input type="file">`.
-          importedFile = true;
-          importedReason = 'imported file';
-          report('change');
+          reportImport(editor.files);
           return;
         }
         // Application-level custom events are not evidence of text entry.
@@ -536,8 +641,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         if (!editor && !event.isTrusted) return;
         if (editor && isSearchField(editor)) return;
         if (editor && isCodeEditorProxy(editor)) {
-          importedFile = true;
-          importedReason = 'code editor';
+          heldInMemory = 'code editor';
           report('change');
           return;
         }
@@ -585,35 +689,65 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
       const onDrop = event => {
         const dt = event.dataTransfer;
         if (dt && ((dt.files && dt.files.length > 0) || (dt.items && Array.from(dt.items).some(i => i.kind === 'file')))) {
-          importedFile = true;
-          importedReason = 'dropped file';
-          report('change');
+          reportImport(dt.files);
         }
       };
       window.addEventListener('drop', onDrop, true);
-      document.addEventListener('drop', onDrop, true);
       document.addEventListener('paste', event => {
         const editor = editorFor(event);
         if (editor && isSearchField(editor)) return;
         const dt = event.clipboardData;
         if (dt && dt.files && dt.files.length > 0) {
-          importedFile = true;
-          importedReason = 'pasted file';
-          report('change');
+          reportImport(dt.files);
           return;
         }
         const text = (dt && dt.getData) ? dt.getData('text/plain') : '';
-        if (text && text.trim().length > 0) {
-          // Protect pasted content in non-input editors, code-editor proxy
-          // textareas (Monaco/CodeMirror/Flow), or large/multi-line pastes
-          // (e.g. JSON blobs) even if the app clears the input afterwards.
-          if (!editor || isCodeEditorProxy(editor) || text.includes('\n') || text.length >= 80) {
-            importedFile = true;
-            importedReason = 'pasted content';
-            report('change');
-          }
+        if (!text || !text.trim()) return;
+        if (!editor || isCodeEditorProxy(editor)) {
+          // A canvas app or a code editor's proxy textarea (Monaco,
+          // CodeMirror, Flow) keeps the text where Barc cannot see it.
+          heldInMemory = 'pasted content';
+          report('change');
+        } else {
+          watchPaste(event, editor, text);
         }
       }, true);
+      // A paste into an ordinary editor is a draft like any typing: protected
+      // while it is there, released once it is sent, cleared or closed. Apps
+      // that insert it themselves may send no input event, so the editor is
+      // noted here. Some (ChatGPT, Claude) turn a long paste into an
+      // attachment instead: if the text never shows up in the editor, it is
+      // treated as a file given to the page.
+      let pendingPastes = 0;
+      function watchPaste(event, editor, text) {
+        if (editor.matches('input[readonly], textarea[readonly], [aria-readonly="true"]')) return;
+        rememberBeforeEdit(event);
+        if (edited.size >= 256 && !edited.has(editor)) unknownEdit = true;
+        else edited.add(editor);
+        report('change');
+        if (!text.includes('\n') && text.length < 80) return;
+        const squash = value => String(value || '').replace(/\s+/g, '');
+        const lines = text.split('\n').map(line => squash(line).slice(0, 40)).filter(line => line.length >= 4).slice(0, 20);
+        if (!lines.length) return;
+        const size = new Blob([text]).size;
+        const arrived = () => [editor, document.activeElement].some(el => {
+          if (!el) return false;
+          const content = squash(typeof el.value === 'string' ? el.value : el.textContent);
+          return lines.some(line => content.includes(line));
+        });
+        pendingPastes++;
+        const settle = found => {
+          pendingPastes--;
+          if (found) report('change');
+          else reportImport([{size}]);
+        };
+        const look = delays => setTimeout(() => {
+          if (arrived()) settle(true);
+          else if (delays.length > 1) look(delays.slice(1));
+          else settle(false);
+        }, delays[0]);
+        look([0, 300, 1500]);
+      }
       function hasDraft(el) {
         const initial = defaults.has(el) ? defaults.get(el) : initialState(el);
         if (rich(el)) {
@@ -650,9 +784,12 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         return el.tagName.toLowerCase() + (el.tagName === 'INPUT' ? '[' + el.type + ']' : '')
           + (label ? ' "' + String(label).slice(0, 40) + '"' : '') + (el.isConnected ? '' : ' (removed)');
       };
-      function isSafe() {
+      // `filesUploaded` is Barc's word that every file given to this page has
+      // been sent, so one still listed in its input is not waiting for anything.
+      function isSafe(filesUploaded) {
         detail = '';
-        if (importedFile) { detail = importedReason || 'imported file'; return false; }
+        if (heldInMemory) { detail = heldInMemory; return false; }
+        if (pendingPastes > 0) { detail = 'pasted content'; return false; }
         if (unknownEdit) { detail = 'edit in a control Barc could not identify'; return false; }
         if (document.designMode === 'on') { detail = 'design mode'; return false; }
         if (!listenersRun && unobservedDraft()) { detail = 'field in a document without scripts'; return false; }
@@ -663,7 +800,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         // Saved task titles and descriptions are not drafts just because they
         // contain text or differ from HTML defaults. File selections remain
         // protected even when no editing event was delivered.
-        for (const el of document.querySelectorAll('input[type="file"]')) {
+        if (!filesUploaded) for (const el of document.querySelectorAll('input[type="file"]')) {
           if (el.files && el.files.length) { detail = describe(el); return false; }
         }
         return true;
@@ -725,11 +862,23 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
       };
       let reportedRealtime = false, reportedBusy = false, reason = '', detail = '';
       const busy = () => openRequests().length > 0 || realtime() || !reliable;
-      const report = event => {
+      const report = (event, extra) => {
         reportedRealtime = realtime();
         reportedBusy = busy();
-        bridge.postMessage({token, event, realtime: reportedRealtime, busy: reportedBusy});
+        bridge.postMessage({token, event, realtime: reportedRealtime, busy: reportedBusy, ...extra});
       };
+      // Sizes of the whole files or buffers in a body, which is how Barc tells
+      // that a small file given to the page has been uploaded.
+      const fileSizes = body => {
+        try {
+          if (body instanceof Blob) return [body.size];
+          if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [body.byteLength];
+          if (body instanceof FormData) return Array.from(body.values()).filter(value => value instanceof Blob).map(value => value.size).slice(0, 256);
+        } catch (error) {}
+        return [];
+      };
+      // 308 is how resumable uploads (Google, YouTube) accept a chunk.
+      const accepted = status => (status >= 200 && status < 300) || status === 308;
       let ageCheck = 0;
       const begin = (key, body, label) => {
         // Forget long polls that never finished rather than let them pile up.
@@ -738,13 +887,20 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
             if (!request.upload && performance.now() - request.start >= requestWindow()) requests.delete(other);
           }
         }
-        requests.set(key, {start: performance.now(), upload: bodySize(body) >= 65536, label});
+        const size = bodySize(body);
+        requests.set(key, {start: performance.now(), upload: size >= 65536, label, size, files: fileSizes(body)});
         report('change');
         // Tell Barc when the request stops counting.
         clearTimeout(ageCheck);
         ageCheck = setTimeout(() => report('change'), requestWindow() + 1);
       };
-      const end = key => { if (requests.delete(key)) report('change'); };
+      const end = (key, ok = false) => {
+        const request = requests.get(key);
+        if (!request) return;
+        requests.delete(key);
+        // A stream's length is unknown; it counts as one upload-sized request.
+        report('change', request.size > 0 ? {sent: request.size === Infinity ? 65536 : request.size, files: request.files, ok} : {});
+      };
       let reliable = true;
       function trackCapture(track) {
         if (tracks.has(track)) return;
@@ -822,7 +978,12 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
           if (['GET','HEAD'].includes(method)) return fetch.apply(this, arguments);
           const key = {};
           begin(key, init && init.body, target(method, input && input.url || input));
-          try { return fetch.apply(this, arguments).finally(() => end(key)); }
+          let ok = false;
+          try {
+            return fetch.apply(this, arguments)
+              .then(response => { ok = accepted(response && response.status); return response; })
+              .finally(() => end(key, ok));
+          }
           catch (error) { end(key); throw error; }
         };
         const open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
@@ -842,7 +1003,7 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
           if ((body == null || bodySize(body) === 0) && ['GET','HEAD'].includes(method)) return send.apply(this, arguments);
           const request = this;
           begin(request, body, target(method || 'POST', addresses.get(request)));
-          request.addEventListener('loadend', () => end(request), {once:true});
+          request.addEventListener('loadend', () => end(request, accepted(request.status)), {once:true});
           try { return send.apply(this, arguments); } catch (error) { end(request); throw error; }
         };
       } catch (error) { reliable = false; }
