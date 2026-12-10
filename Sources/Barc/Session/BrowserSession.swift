@@ -2986,6 +2986,21 @@ final class BrowserSession {
         return suspended
     }
 
+    /// Sleeps one hidden tab because the person asked, saving what automatic
+    /// sleep saves first: scroll positions, session storage and typed text.
+    /// A page too busy to answer is not waited for.
+    @discardableResult
+    func sleepNow(_ tab: Tab, patience: Duration = .seconds(2)) async -> Bool {
+        guard tab.isLoaded, !visibleTabIDs.contains(tab.id) else { return false }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            var waiting: CheckedContinuation<Void, Never>? = continuation
+            let finish: @MainActor () -> Void = { waiting?.resume(); waiting = nil }
+            Task { @MainActor in await tab.captureRehydrationState(force: true); finish() }
+            Task { @MainActor in try? await Task.sleep(for: patience); finish() }
+        }
+        return suspend([tab]) == 1
+    }
+
     // MARK: - History
 
     func historySuggestions(matching prefix: String, limit: Int = 8) async -> [HistoryEntry] {

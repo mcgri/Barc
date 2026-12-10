@@ -2705,7 +2705,7 @@ final class SidebarViewController: NSViewController {
     @objc private func sleepTabFromMenu(_ sender: Any?) {
         guard let tab = tab(from: sender) else { return }
         tab.setKeepsAwake(false)
-        session.suspend([tab])
+        Task { [session] in await session.sleepNow(tab) }
     }
 
     /// Archives one tab by hand, with no threshold and no waiting. Same reading

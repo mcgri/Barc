@@ -65,6 +65,15 @@ enum TabSuspension {
     static let veryHeavyThreshold: UInt64 = 1024 * 1024 * 1024
     static let veryHeavyDelay: TimeInterval = 60
     static let budgetGrace: TimeInterval = 120
+    /// A page worth mentioning when it will not sleep: at least this heavy,
+    /// this long out of sight, and not mentioned this recently.
+    static var noticeThreshold: UInt64 = 300 * 1024 * 1024
+    static let noticeDelay: TimeInterval = 15 * 60
+    static let noticeInterval: TimeInterval = 6 * 3_600
+
+    static func shouldNoticeKeptAwake(memory: UInt64, idle: TimeInterval, lastNotice: TimeInterval?, now: TimeInterval) -> Bool {
+        memory >= noticeThreshold && idle >= noticeDelay && lastNotice.map { now - $0 >= noticeInterval } ?? true
+    }
 
     /// A page an idle sweep refused, so one that keeps refusing without doing
     /// anything is not inspected in every frame every ten seconds for hours.

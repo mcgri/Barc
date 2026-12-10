@@ -29,6 +29,10 @@ final class TabSuspender {
     private let additionalVisibleProfiles: () -> Set<Space.Identity>
     /// Tabs whose page refused the last idle sweep; see `SleepRefusal`.
     private var refusals: [Tab.ID: TabSuspension.SleepRefusal] = [:]
+    /// When the person was last told a page is stuck awake, so each one is
+    /// mentioned a few times a day at most.
+    private var keptAwakeNotices: [Tab.ID: TimeInterval] = [:]
+    private let isFrontmost: () -> Bool
     private var clock = ProfileHibernationClock()
     private var subscription: AnyCancellable?
     private var sweepTask: Task<Void, Never>?
@@ -47,7 +51,8 @@ final class TabSuspender {
          validatePage: @escaping (WKWebView) -> Bool = { PageHibernationGuard.shared.hasCurrentApproval(for: $0) },
          protectsTransfer: @escaping (WKWebView) -> Bool = { DownloadManager.shared.protectsFromHibernation($0) },
          pageRevision: @escaping (WKWebView) -> Int? = { PageHibernationGuard.shared.activityRevision(of: $0) },
-         additionalVisibleProfiles: @escaping () -> Set<Space.Identity> = { WebEnvironment.shared.visibleIdentities }) {
+         additionalVisibleProfiles: @escaping () -> Set<Space.Identity> = { WebEnvironment.shared.visibleIdentities },
+         isFrontmost: @escaping () -> Bool = { NSApplication.shared.isActive }) {
         self.session = session
         self.settings = settings
         self.uptime = uptime
@@ -56,6 +61,7 @@ final class TabSuspender {
         self.protectsTransfer = protectsTransfer
         self.pageRevision = pageRevision
         self.additionalVisibleProfiles = additionalVisibleProfiles
+        self.isFrontmost = isFrontmost
         subscription = session.changes.sink { [weak self] change in
             switch change {
             case .activeTab, .spaces, .tabs, .structure:
@@ -212,6 +218,7 @@ final class TabSuspender {
                         refusals[member.id] = .next(after: refusals[member.id],
                             revision: member.currentWebView.flatMap(pageRevision), at: uptime())
                     }
+                    noticeKeptAwake(member)
                     // Why a due tab stayed awake; invisible otherwise outside the Task Manager.
                     if Metrics.isLoggingEnabled {
                         let detail = member.currentWebView.map { PageHibernationGuard.shared.sleepDetail(for: $0) } ?? ""
@@ -268,6 +275,44 @@ final class TabSuspender {
             }
             MemoryRelief.shared.requestRelief()
         }
+    }
+
+    /// Tells the person about a heavy page that has been out of sight for a
+    /// while and still will not sleep. Barc never discards work it cannot see
+    /// is saved, so without this a page can sit on a gigabyte for days with
+    /// nothing on screen to say so.
+    private func noticeKeptAwake(_ tab: Tab) {
+        let now = uptime()
+        guard let showToast = session.showToast, isFrontmost(),
+              let usage = sweepResources[tab.id], usage.hasMeasuredMemory,
+              TabSuspension.shouldNoticeKeptAwake(memory: usage.memoryBytes, idle: clock.tabIdle(tab.id, now: now),
+                                                  lastNotice: keptAwakeNotices[tab.id], now: now) else { return }
+        let reason = tab.automaticSleepExplanation
+        guard !PageHibernationGuard.activityReasons.contains(reason) else { return }
+        keptAwakeNotices = keptAwakeNotices.filter { id, _ in session.allTabs.contains { $0.id == id } }
+        keptAwakeNotices[tab.id] = now
+        let site = tab.url.host() ?? tab.displayTitle
+        let memory = usage.formattedMemory
+        showToast(Toast(symbolName: "moon.zzz", message: "\(site) is awake, using \(memory)",
+                        action: .init(title: "Sleep…") { [weak self, weak tab] in
+                            guard let self, let tab else { return }
+                            self.confirmSleep(tab, site: site, memory: memory, reason: reason)
+                        },
+                        duration: 8, identity: "kept-awake-\(tab.id.uuidString)"))
+    }
+
+    private func confirmSleep(_ tab: Tab, site: String, memory: String, reason: String) {
+        let alert = NSAlert()
+        alert.messageText = "Put \(site) to sleep?"
+        alert.informativeText = "It has stayed awake because: \(reason.prefix(1).lowercased() + reason.dropFirst()).\n\nSleeping frees \(memory). Barc brings back your place and most typed text, but anything the page has not saved itself could be lost."
+        alert.addButton(withTitle: "Sleep")
+        alert.addButton(withTitle: "Keep Awake")
+        let finish: (NSApplication.ModalResponse) -> Void = { [session] response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { await session.sleepNow(tab) }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow { alert.beginSheetModal(for: window, completionHandler: finish) }
+        else { finish(alert.runModal()) }
     }
 
     /// True when Barc itself has been unfocused in the background long enough

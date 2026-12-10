@@ -26,7 +26,7 @@ enum FileUploadPanel {
         if let chooser = testChooser {
             let urls = chooser(panel)
             if let urls, !urls.isEmpty {
-                PageHibernationGuard.shared.markImportedFile(in: webView)
+                PageHibernationGuard.shared.markImportedFiles(urls, in: webView)
             }
             completion(urls)
             return
@@ -34,7 +34,7 @@ enum FileUploadPanel {
         let finish: (NSApplication.ModalResponse) -> Void = { response in
             let urls = response == .OK ? panel.urls : nil
             if let urls, !urls.isEmpty {
-                PageHibernationGuard.shared.markImportedFile(in: webView)
+                PageHibernationGuard.shared.markImportedFiles(urls, in: webView)
             }
             completion(urls)
         }
