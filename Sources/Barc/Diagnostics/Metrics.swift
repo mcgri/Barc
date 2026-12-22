@@ -59,12 +59,19 @@ enum Metrics {
     /// as `measurements.1.log`. Left alone it grew to 15 MB in eight days.
     static let logLimit: UInt64 = 5 * 1024 * 1024
 
+    private static let logQueue = DispatchQueue(label: "barc.metrics-log", qos: .utility)
+    private nonisolated(unsafe) static let isoFormatter = ISO8601DateFormatter()
+
     static func log(_ message: String) {
         guard isLoggingEnabled else { return }
-        let stamp = ISO8601DateFormatter().string(from: .now)
-        guard let line = "\(stamp) \(message)\n".data(using: .utf8) else { return }
-        AppPaths.ensureSupportDirectory()
-        append(line, to: logFile)
+        let now = Date.now
+        let file = logFile
+        logQueue.async {
+            let stamp = isoFormatter.string(from: now)
+            guard let line = "\(stamp) \(message)\n".data(using: .utf8) else { return }
+            AppPaths.ensureSupportDirectory()
+            append(line, to: file)
+        }
     }
 
     /// Measurement is a diagnostic. Every failure here is swallowed on

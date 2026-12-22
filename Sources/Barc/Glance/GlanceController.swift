@@ -250,7 +250,10 @@ final class GlanceController {
             webView.stopLoading()
         }
         _ = overlay.releasePage()
-        if let webView { WebViewRetirement.shared.retire(webView) }
+        if let webView {
+            WebViewRetirement.releaseContentController(of: webView)
+            WebViewRetirement.shared.retire(webView)
+        }
         webView = nil
         coordinator = nil
         focusRelay = nil

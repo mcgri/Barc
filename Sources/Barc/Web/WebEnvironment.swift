@@ -182,6 +182,11 @@ final class WebEnvironment {
         Self.disableUnstableWebKitFeatures(in: configuration.preferences)
         JavaScriptMemoryTuning.apply(to: configuration)
 
+        // Attach SitePolicy first while `userContentController.userScripts` is
+        // empty so the policy script lands at index 0 with zero
+        // `removeAllUserScripts()` thrashing across the remaining coordinators.
+        SitePolicy.shared.attach(configuration.userContentController)
+
         PageHibernationGuard.shared.attach(configuration.userContentController)
 
         // Glance records the link under the pointer on mousedown, in a content
@@ -197,8 +202,6 @@ final class WebEnvironment {
         ElementPickerCoordinator.shared.attach(configuration.userContentController)
         // JSON documents, made readable.
         JSONFormatting.shared.attach(configuration.userContentController)
-        // The per-site settings that live in the page.
-        SitePolicy.shared.attach(configuration.userContentController)
         // Save and fill logins from the macOS Keychain.
         PasswordAutofill.shared.attach(configuration.userContentController)
         FormAutofill.shared.attach(configuration.userContentController)

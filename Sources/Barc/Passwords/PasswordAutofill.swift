@@ -48,9 +48,16 @@ final class PasswordAutofill: NSObject {
         super.init()
     }
 
+    private static let cachedUserScript = WKUserScript(
+        source: PasswordAutofill.script,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true,
+        in: PasswordAutofill.contentWorld
+    )
+
     func attach(_ controller: WKUserContentController) {
         controller.addScriptMessageHandler(self, contentWorld: Self.contentWorld, name: Self.messageName)
-        controller.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Self.contentWorld))
+        controller.addUserScript(Self.cachedUserScript)
     }
 
     // MARK: - Backing the script
@@ -91,7 +98,7 @@ final class PasswordAutofill: NSObject {
     /// Touch ID (or the login password) before a saved password is revealed to a
     /// page, when the setting asks for it. A machine with no biometrics falls
     /// through so autofill still works.
-    private func authorize() async -> Bool {
+    func authorize() async -> Bool {
         guard settings.passwordUsesTouchID else { return true }
         let context = LAContext()
         context.localizedFallbackTitle = "Enter Password"

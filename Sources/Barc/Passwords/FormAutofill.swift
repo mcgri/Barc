@@ -274,13 +274,25 @@ final class FormAutofill: NSObject {
         for controller in controllers.allObjects { apply(to: controller) }
     }
 
+    private static let cachedUserScript = WKUserScript(
+        source: FormAutofill.script,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: false
+    )
+
     private func apply(to controller: WKUserContentController) {
-        let others = controller.userScripts.filter { $0.source != Self.script }
+        let shouldEnable = settings.formAutofillEnabled || settings.cardAutofillEnabled
+        let existing = controller.userScripts
+        let hasScript = existing.contains { $0.source == Self.script }
+        if shouldEnable {
+            guard !hasScript else { return }
+            controller.addUserScript(Self.cachedUserScript)
+            return
+        }
+        guard hasScript else { return }
+        let others = existing.filter { $0.source != Self.script }
         controller.removeAllUserScripts()
         for script in others { controller.addUserScript(script) }
-        if settings.formAutofillEnabled || settings.cardAutofillEnabled {
-            controller.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
-        }
     }
 
     /// What the page gets for an identity field: the first identity's

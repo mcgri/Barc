@@ -552,7 +552,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         DownloadManager.shared.pruneCompleted(atLaunch: true)
         Metrics.reportLaunchIfRequested(stage: "housekeeping-done")
         UpdateController.shared.startBackgroundChecking()
-        TabResourceMonitor.shared.startBackgroundMonitoring(session: session)
+        // Runaway-tab checks run inside `TabSuspender`'s single coalesced sweep
+        // so Barc avoids a second independent 20-second sampling timer.
         #if BARC_LOCAL_RAM_LOG
         RAMHistoryLog.shared.start(session: session)
         #endif

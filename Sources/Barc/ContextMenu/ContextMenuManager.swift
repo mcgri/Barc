@@ -34,15 +34,10 @@ final class ContextMenuManager: NSObject {
         super.init()
     }
 
-    /// Injects the selection tracking script into the web view configuration.
-    func install(in configuration: WKWebViewConfiguration) {
-        let controller = configuration.userContentController
-        controller.removeScriptMessageHandler(forName: Self.messageHandlerName, contentWorld: .defaultClient)
-        controller.add(self, contentWorld: .defaultClient, name: Self.messageHandlerName)
-
-        let scriptSource = """
+    private static let cachedSelectionUserScript = WKUserScript(
+        source: """
         (function () {
-          const handler = window.webkit?.messageHandlers?.\(Self.messageHandlerName);
+          const handler = window.webkit?.messageHandlers?.\(ContextMenuManager.messageHandlerName);
           if (!handler) { return; }
 
           function notifySelection() {
@@ -55,16 +50,18 @@ final class ContextMenuManager: NSObject {
 
           document.addEventListener('contextmenu', notifySelection, { capture: true, passive: true });
         })();
-        """
+        """,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false,
+        in: .defaultClient
+    )
 
-        controller.addUserScript(
-            WKUserScript(
-                source: scriptSource,
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false,
-                in: .defaultClient
-            )
-        )
+    /// Injects the selection tracking script into the web view configuration.
+    func install(in configuration: WKWebViewConfiguration) {
+        let controller = configuration.userContentController
+        controller.removeScriptMessageHandler(forName: Self.messageHandlerName, contentWorld: .defaultClient)
+        controller.add(self, contentWorld: .defaultClient, name: Self.messageHandlerName)
+        controller.addUserScript(Self.cachedSelectionUserScript)
     }
 
     /// Records text selection for a specific web view.

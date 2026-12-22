@@ -6,6 +6,30 @@ import WebKit
 @Suite("Window close and OAuth popups")
 @MainActor
 struct WindowCloseTests {
+    @Test("WebKit opens a new tab without selecting it, even after the link loads")
+    func linkedTabStaysInBackground() async throws {
+        let session = TestSession.make().0
+        let opener = try #require(session.activeTab)
+        let view = opener.webView()
+        view.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        view.loadHTMLString("<a href='about:blank' target='_blank'>Open</a>", baseURL: nil)
+        for _ in 0..<100 {
+            if !view.isLoading, view.url != nil { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        _ = try await view.evaluateJavaScript("document.querySelector('a').click(); true")
+        for _ in 0..<100 {
+            if let child = session.activeSpace.tabs.first, child !== opener,
+               let page = child.currentWebView, page.url != nil, !page.isLoading { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let child = try #require(session.activeSpace.tabs.first)
+        #expect(child.openerTabID == opener.id)
+        #expect(child.currentWebView?.url?.absoluteString == "about:blank")
+        #expect(child.currentWebView?.isLoading == false)
+        #expect(session.activeTab === opener)
+    }
+
     @Test("Closing a script-opened child tab returns selection to its opener")
     func closingChildReturnsToOpener() {
         let session = TestSession.make().0
@@ -15,6 +39,8 @@ struct WindowCloseTests {
 
         let config = WebEnvironment.shared.makeConfiguration(for: session.activeSpace.identity)
         let popup = session.adoptChildTab(of: opener, configuration: config)
+        #expect(session.activeTab === opener)
+        session.selectTab(popup)
         #expect(session.activeTab === popup)
         #expect(popup.openerTabID == opener.id)
 
@@ -34,6 +60,7 @@ struct WindowCloseTests {
 
         let config = WebEnvironment.shared.makeConfiguration(for: session.activeSpace.identity)
         let popup = session.adoptChildTab(of: opener, configuration: config)
+        session.selectTab(popup)
         session.closeTab(opener)
         #expect(session.activeTab === popup)
 

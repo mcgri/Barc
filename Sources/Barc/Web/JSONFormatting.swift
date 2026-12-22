@@ -32,15 +32,27 @@ final class JSONFormatting {
         for controller in controllers.allObjects { apply(to: controller) }
     }
 
+    private static let cachedUserScript = WKUserScript(
+        source: JSONFormatting.source,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+
     /// Other scripts on the controller -- Glance's link monitor -- are put
     /// back after the clear, so this switch cannot take them away.
     private func apply(to controller: WKUserContentController) {
-        let others = controller.userScripts.filter { $0.source != Self.source }
+        let shouldEnable = settings.formatsJSON
+        let existing = controller.userScripts
+        let hasScript = existing.contains { $0.source == Self.source }
+        if shouldEnable {
+            guard !hasScript else { return }
+            controller.addUserScript(Self.cachedUserScript)
+            return
+        }
+        guard hasScript else { return }
+        let others = existing.filter { $0.source != Self.source }
         controller.removeAllUserScripts()
         for script in others { controller.addUserScript(script) }
-        if settings.formatsJSON {
-            controller.addUserScript(WKUserScript(source: Self.source, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        }
     }
 
     static let source = """

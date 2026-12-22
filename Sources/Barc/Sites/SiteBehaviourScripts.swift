@@ -27,14 +27,12 @@ enum SiteBehaviourScripts {
     /// `SitePolicy.attach`, which is already on the actor, so this states what
     /// was already true rather than changing anything.
     @MainActor
-    static var all: [WKUserScript] {
-        [
-            WKUserScript(source: documentStart, injectionTime: .atDocumentStart, forMainFrameOnly: false),
-            WKUserScript(source: referrer, injectionTime: .atDocumentStart, forMainFrameOnly: true),
-            WKUserScript(source: autoplaySweep, injectionTime: .atDocumentEnd, forMainFrameOnly: false),
-            WKUserScript(source: reader, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
-        ]
-    }
+    static let all: [WKUserScript] = [
+        WKUserScript(source: documentStart, injectionTime: .atDocumentStart, forMainFrameOnly: false),
+        WKUserScript(source: referrer, injectionTime: .atDocumentStart, forMainFrameOnly: true),
+        WKUserScript(source: autoplaySweep, injectionTime: .atDocumentEnd, forMainFrameOnly: false),
+        WKUserScript(source: reader, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+    ]
 
     private static let policy = "((window.__barcSite || {})"
 

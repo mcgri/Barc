@@ -5,13 +5,11 @@ import WebKit
 /// Generates the injected JavaScript providing Vimium-style modal navigation bindings.
 public enum VimNavigationScript {
     @MainActor
-    public static var userScript: WKUserScript {
-        WKUserScript(
-            source: script,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false
-        )
-    }
+    public static let userScript = WKUserScript(
+        source: script,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: false
+    )
 
     public static let script = """
     (function() {

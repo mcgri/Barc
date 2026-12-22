@@ -1476,7 +1476,6 @@ final class SidebarViewController: NSViewController {
     /// misdraws, and a dragged tab is a reorder.
     private func applyRowChanges(from before: [SidebarRow.Identity], to after: [SidebarRow.Identity]) {
         pendingEntrances = []
-        guard !reducesMotion else { tableView.reloadData();return }
 
         let removed: IndexSet
         let inserted: IndexSet
@@ -1494,6 +1493,18 @@ final class SidebarViewController: NSViewController {
         case .edits(let removals, let insertions):
             removed = removals
             inserted = insertions
+        }
+
+        if reducesMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                tableView.beginUpdates()
+                tableView.removeRows(at: removed, withAnimation: [])
+                tableView.insertRows(at: inserted, withAnimation: [])
+                tableView.endUpdates()
+            }
+            refreshRows(excluding: inserted)
+            return
         }
 
         pendingEntrances = Set(inserted.map { after[$0] })

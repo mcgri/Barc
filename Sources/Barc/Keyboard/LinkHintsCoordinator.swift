@@ -67,7 +67,7 @@ extension LinkHintsCoordinator: WKScriptMessageHandler {
             }
 
             if let window = message.webView?.window?.windowController as? BrowserWindowController {
-                _ = window.session.newTab(url: url)
+                _ = window.session.newTab(url: url, select: false)
                 window.session.showToast?(
                     Toast(
                         symbolName: "link.badge.plus",

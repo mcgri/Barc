@@ -44,18 +44,33 @@ final class BoostCoordinator {
     }
 
     func updateScript(in controller: WKUserContentController) {
-        let others = controller.userScripts.filter { !$0.source.hasPrefix(Self.marker) }
-        controller.removeAllUserScripts()
-        for script in others { controller.addUserScript(script) }
+        let hasEnabledBoosts = store.boosts.contains(where: \.isEnabled)
+        let existing = controller.userScripts
+        let hasExisting = existing.contains { $0.source.hasPrefix(Self.marker) }
+        if !hasEnabledBoosts && !hasExisting { return }
 
-        guard store.boosts.contains(where: \.isEnabled) else { return }
-        controller.addUserScript(
-            WKUserScript(
-                source: Self.bootstrapSource(boosts: store.boosts),
+        if hasEnabledBoosts {
+            let source = Self.bootstrapSource(boosts: store.boosts)
+            if hasExisting, existing.contains(where: { $0.source == source }) { return }
+            let script = WKUserScript(
+                source: source,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false
             )
-        )
+            if !hasExisting {
+                controller.addUserScript(script)
+                return
+            }
+            let others = existing.filter { !$0.source.hasPrefix(Self.marker) }
+            controller.removeAllUserScripts()
+            for s in others { controller.addUserScript(s) }
+            controller.addUserScript(script)
+            return
+        }
+
+        let others = existing.filter { !$0.source.hasPrefix(Self.marker) }
+        controller.removeAllUserScripts()
+        for script in others { controller.addUserScript(script) }
     }
 
     func apply(for url: URL?, to controller: WKUserContentController) {

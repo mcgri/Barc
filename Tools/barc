@@ -4,10 +4,14 @@
 # Contents/Resources/barc-cli; link it somewhere on your PATH:
 #   ln -s /Applications/Barc.app/Contents/Resources/barc-cli /usr/local/bin/barc
 #
+#   barc headless spaces | list | --space NAME | --profile NAME
 #   barc open URL [--space NAME] [--background]   open a page
 #   barc space NAME                               switch to a Space
 #   barc command ID                               run a palette command (e.g. print-page)
 #   barc new-tab                                  open a new tab
+#   barc snapshot [-i]                          list accessible elements
+#   barc click|focus|raise @ref                  act on a snapshot reference
+#   barc fill @ref VALUE                         set an editable field
 #   barc url ...                                  print the barc:// address instead of opening it
 set -e
 
@@ -16,7 +20,7 @@ encode() {
 }
 
 usage() {
-    sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 }
 
@@ -25,6 +29,23 @@ if [ "${1-}" = "url" ]; then print_only=1; shift; fi
 [ $# -ge 1 ] || usage
 
 case "$1" in
+    headless)
+        [ "$print_only" -eq 0 ] || usage
+        shift
+        here="$(dirname "$(realpath "$0")")"
+        if [ -x "$here/../MacOS/Barc" ]; then
+            exec "$here/../MacOS/Barc" --headless "$@"
+        fi
+        exec /usr/bin/swift run --package-path "$here/.." Barc --headless "$@"
+        ;;
+    snapshot|click|focus|raise|fill)
+        [ "$print_only" -eq 0 ] || usage
+        here="$(dirname "$(realpath "$0")")"
+        if [ -x "$here/../MacOS/barc-control" ]; then
+            exec "$here/../MacOS/barc-control" "$@"
+        fi
+        exec /usr/bin/swift -swift-version 6 "$here/../Sources/BarcControl/main.swift" "$@"
+        ;;
     open)
         [ $# -ge 2 ] || usage
         target="barc://tab?url=$(encode "$2")"

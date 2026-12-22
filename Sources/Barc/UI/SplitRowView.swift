@@ -9,7 +9,7 @@ final class SplitRowView: NSTableCellView {
     var onCloseUnit: (() -> Void)?
     private let unitName = SidebarLabel(labelWithString:"")
     private let unitIcon = NSImageView()
-    private let unitClose = NSButton(image:NSImage(systemSymbolName:"xmark",accessibilityDescription:"Close Split View")!,target:nil,action:nil)
+    private let unitClose = NSButton(image: SymbolImageCache.image(named: "xmark", accessibilityDescription: "Close Split View")!, target: nil, action: nil)
     private(set) var isNamed = false
     private var unitArtwork:SpaceIcon = .automatic
     var isEditingName = false { didSet { refreshNameVisibility() } }
@@ -121,7 +121,7 @@ final class SplitRowView: NSTableCellView {
     private func refreshUnitIcon() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             unitIcon.image = unitArtwork.isCustomized ? unitArtwork.image(color:Style.Colors.sidebarPrimaryText,title:unitName.stringValue,side:16)
-                : NSImage(systemSymbolName:"rectangle.split.2x1",accessibilityDescription:nil)
+                : SymbolImageCache.image(named: "rectangle.split.2x1")
             unitIcon.contentTintColor = Style.Colors.sidebarPrimaryText
         }
     }
@@ -185,7 +185,7 @@ final class SplitRowView: NSTableCellView {
         let title = SidebarLabel(labelWithString:"")
         private let emoji = NSTextField(labelWithString:"")
         private let symbol = NSImageView()
-        private let close = NSButton(image:NSImage(systemSymbolName:"xmark",accessibilityDescription:"Close Tab")!,target:nil,action:nil)
+        private let close = NSButton(image: SymbolImageCache.image(named: "xmark", accessibilityDescription: "Close Tab")!, target: nil, action: nil)
         private var content = TabRowContent(title:"")
         private var tracking:NSTrackingArea?
         var onActivate:(() -> Void)?
