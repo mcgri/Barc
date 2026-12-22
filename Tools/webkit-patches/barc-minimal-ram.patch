@@ -367,24 +367,6 @@ index caf87cfe65..5ba12e5358 100644
  private:
      friend class GridTrackSizingAlgorithm;
      friend class GridTrackSizingAlgorithmStrategy;
-diff --git a/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp b/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
-index a71a1c6250..48b7b84edb 100644
---- a/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
-+++ b/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
-@@ -601,6 +601,13 @@ void GPUConnectionToWebProcess::lowMemoryHandler(Critical critical, Synchronous
- {
-     if (m_sharedResourceCache)
-         m_sharedResourceCache->lowMemoryHandler();
-+    /* Barc minimal-RAM tuning: flush RemoteRenderingBackend cached display lists/resources on memory pressure. */
-+    for (auto& backend : m_remoteRenderingBackendMap.values()) {
-+        Ref protectedBackend { *backend.get() };
-+        protectedBackend->workQueue().dispatch([protectedBackend = WTF::move(protectedBackend)] {
-+            protectedBackend->releaseMemory();
-+        });
-+    }
- #if ENABLE(VIDEO)
-     protect(videoFrameObjectHeap())->lowMemoryHandler();
- #endif
 diff --git a/Source/WebKit/GPUProcess/GPUProcess.cpp b/Source/WebKit/GPUProcess/GPUProcess.cpp
 index 68b11466b1..b21dd489ba 100644
 --- a/Source/WebKit/GPUProcess/GPUProcess.cpp
@@ -459,18 +441,6 @@ index 6fc60811a4..bd6c2f6751 100644
  
      return allSucceeded;
  }
-diff --git a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
-index a59c156a6c..b38de72dd0 100644
---- a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
-+++ b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
-@@ -167,6 +167,7 @@ private:
-     void createDisplayListRecorder(RemoteDisplayListRecorderIdentifier);
-     void sinkDisplayListRecorderIntoDisplayList(RemoteDisplayListRecorderIdentifier, RemoteDisplayListIdentifier);
-     void releaseDisplayList(RemoteDisplayListIdentifier);
-+    friend class GPUConnectionToWebProcess;
-     void destroyGetPixelBufferSharedMemory();
-     void nativeImageBitmap(WebCore::RenderingResourceIdentifier imageIdentifier, CompletionHandler<void(std::optional<WebCore::ShareableBitmap::Handle>)>&&);
-     void cacheNativeImage(WebCore::ShareableBitmap::Handle&&, WebCore::RenderingResourceIdentifier);
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 index 929d4b12b0..760240425d 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
