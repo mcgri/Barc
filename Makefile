@@ -41,12 +41,14 @@ ICON_MARK    := Resources/Icon/barc-icon.png
 # still applies the entitlements (and so still sandboxes) on this machine but
 # cannot be distributed or notarised.
 #   make bundle DEV_ID="Developer ID Application: You (TEAMID)"
+#   make bundle-custom-webkit PROVISIONING_PROFILE=~/Downloads/Barc.provisionprofile
 #   make notarize DEV_ID="..." NOTARY_PROFILE=barc-notary
 # NOTARY_PROFILE names credentials stored once with:
 #   xcrun notarytool store-credentials barc-notary \
 #       --apple-id you@example.com --team-id TEAMID --password <app-specific>
-DEV_ID         ?=
-NOTARY_PROFILE ?=
+DEV_ID               ?=
+PROVISIONING_PROFILE ?=
+NOTARY_PROFILE       ?=
 # The local RAM history log (Sources/Barc/Diagnostics/RAMHistoryLog.swift). Never
 # in a release: without this flag none of its code is compiled, so there is
 # nothing a release could switch on. It builds in its own scratch directory, so
@@ -176,7 +178,7 @@ endif
 
 bundle-custom-webkit: rust-core
 	@chmod +x Tools/bundle-custom-webkit.sh
-	@./Tools/bundle-custom-webkit.sh "$(BUILD_DIR)/$(APP_NAME)-CustomWebKit.app"
+	@DEV_ID="$(DEV_ID)" PROVISIONING_PROFILE="$(PROVISIONING_PROFILE)" ./Tools/bundle-custom-webkit.sh "$(BUILD_DIR)/$(APP_NAME)-CustomWebKit.app"
 
 run: bundle
 	@open "$(APP_BUNDLE)"

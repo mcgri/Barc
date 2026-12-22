@@ -18,6 +18,10 @@ final class PasswordsSettingsViewController: NSViewController {
     private var macImport: MacPasswordImportWindowController?
     private let identityAutofill = NSButton(checkboxWithTitle: "AutoFill names, addresses and contact details", target: nil, action: nil)
     private let cardAutofill = NSButton(checkboxWithTitle: "AutoFill payment cards", target: nil, action: nil)
+    private let passkeyStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let passkeyActionButton = NSButton(title: "Authorize Apple Passkeys\u{2026}", target: nil, action: nil)
+    private let passkeyNote = NSTextField(wrappingLabelWithString: "")
+    private var passkeyActionRow: SettingsFormRow?
     private var autofillManager: AutofillManagerWindowController?
     private var autofillManagerIdentity: Space.Identity?
     /// The rows only Keychain AutoFill uses, and the rows only "Others" uses,
@@ -75,6 +79,15 @@ final class PasswordsSettingsViewController: NSViewController {
             linkRows.append(row)
         }
 
+        form.addSection("Passkeys")
+        passkeyStatusLabel.font = .systemFont(ofSize: 13)
+        passkeyActionButton.bezelStyle = .rounded
+        passkeyActionButton.target = self
+        passkeyActionButton.action = #selector(passkeyActionClicked)
+        form.addRow("Apple Passwords", passkeyStatusLabel)
+        passkeyActionRow = form.addContinuation(passkeyActionButton)
+        form.addNote(passkeyNote)
+
         form.addSection("Import passwords")
         let importMac = NSButton(title: "Import passwords from macOS…", target: self, action: #selector(importMacPasswords))
         importMac.bezelStyle = .rounded
@@ -110,6 +123,52 @@ final class PasswordsSettingsViewController: NSViewController {
         identityAutofill.state = settings.formAutofillEnabled ? .on : .off
         cardAutofill.state = settings.cardAutofillEnabled ? .on : .off
         syncProvider()
+        syncPasskeyStatus()
+    }
+
+    private func syncPasskeyStatus(_ overrideStatus: PasskeyManager.Status? = nil) {
+        let status = overrideStatus ?? PasskeyManager.shared.currentStatus()
+        passkeyStatusLabel.stringValue = status.summary
+        passkeyNote.stringValue = status.detailNote
+        switch status {
+        case .authorized:
+            passkeyActionRow?.isHidden = true
+        case .notDetermined:
+            passkeyActionButton.title = "Authorize Apple Passkeys\u{2026}"
+            passkeyActionButton.isEnabled = true
+            passkeyActionRow?.isHidden = false
+        case .denied:
+            passkeyActionButton.title = "Open System Settings\u{2026}"
+            passkeyActionButton.isEnabled = true
+            passkeyActionRow?.isHidden = false
+        case .missingEntitlement:
+            passkeyActionButton.title = "Apple Request Form\u{2026}"
+            passkeyActionButton.isEnabled = true
+            passkeyActionRow?.isHidden = false
+        }
+    }
+
+    @objc private func passkeyActionClicked() {
+        switch PasskeyManager.shared.currentStatus() {
+        case .notDetermined:
+            passkeyActionButton.isEnabled = false
+            Task { @MainActor [weak self] in
+                let updated = await PasskeyManager.shared.requestAuthorization()
+                self?.syncPasskeyStatus(updated)
+            }
+        case .denied:
+            PasskeyManager.shared.openSystemPasskeySettings()
+        case .missingEntitlement:
+            if let url = URL(string: "https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential") {
+                session.newTab(url: url)
+                for window in NSApp.windows where window.windowController is BrowserWindowController {
+                    window.makeKeyAndOrderFront(nil)
+                    break
+                }
+            }
+        case .authorized:
+            syncPasskeyStatus(.authorized)
+        }
     }
 
     /// Keychain AutoFill shows its switches; "Others" swaps them for a warning
