@@ -2,8 +2,9 @@
 import AppKit
 import WebKit
 
-/// One pane of a split: a live web view in a rounded card, with a focus outline,
-/// sticky toggle button, unsplit button, and close button that appears on hover.
+/// One pane of a split: a live web view in a rounded card, with a focus outline
+/// and a floating frosted action pill (layout toggle, unsplit, stick, close)
+/// that appears on hover.
 ///
 /// The pane owns none of the web view's lifetime. `Tab` does, which is
 /// what lets the same web view move from the single-page container into a pane
@@ -15,8 +16,13 @@ final class SplitPaneView: NSView {
     var onClose: (() -> Void)?
     var onToggleStick: (() -> Void)?
     var onUnsplit: (() -> Void)?
+    var onToggleOrientation: (() -> Void)?
 
     private var webView: WKWebView?
+    private var errorPage: ErrorPageView?
+    private let toolbarPill = NSVisualEffectView()
+    private let toolbarStack = NSStackView()
+    private let layoutButton = NSButton()
     private let closeButton = NSButton()
     private let stickButton = NSButton()
     private let unsplitButton = NSButton()
@@ -25,6 +31,7 @@ final class SplitPaneView: NSView {
     private(set) var isFocused = false
     private(set) var isSticky = false
     private var isHovered = false
+    private var currentGrid: SplitLayout.Grid = .sideBySide
 
     init(tabID: Tab.ID) {
         self.tabID = tabID
@@ -48,73 +55,127 @@ final class SplitPaneView: NSView {
     }
 
     private func buildButtons() {
-        // 1. Close Button (trailing)
-        let closeImage = NSImage(
-            systemSymbolName: "xmark.circle.fill",
-            accessibilityDescription: "Close this pane"
-        )
-        closeButton.image = closeImage
-        closeButton.imagePosition = .imageOnly
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .regularSquare
-        closeButton.contentTintColor = .secondaryLabelColor
-        closeButton.target = self
-        closeButton.action = #selector(close)
-        closeButton.toolTip = "Close this pane"
-        closeButton.isHidden = true
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(closeButton)
+        toolbarPill.material = .popover
+        toolbarPill.blendingMode = .withinWindow
+        toolbarPill.state = .active
+        toolbarPill.wantsLayer = true
+        toolbarPill.layer?.cornerRadius = 13
+        toolbarPill.layer?.cornerCurve = .continuous
+        toolbarPill.layer?.masksToBounds = true
+        toolbarPill.layer?.borderWidth = Style.Metrics.hairline
+        toolbarPill.layer?.borderColor = Style.Colors.hairline.cgColor
+        toolbarPill.isHidden = true
+        toolbarPill.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(toolbarPill)
 
-        // 2. Stick Button (middle)
-        let stickImage = NSImage(
-            systemSymbolName: "pin",
-            accessibilityDescription: "Stick this pane"
-        )
-        stickButton.image = stickImage
-        stickButton.imagePosition = .imageOnly
-        stickButton.isBordered = false
-        stickButton.bezelStyle = .regularSquare
-        stickButton.contentTintColor = .secondaryLabelColor
-        stickButton.target = self
-        stickButton.action = #selector(toggleStick)
-        stickButton.toolTip = "Stick this pane (keep open while switching other tabs)"
-        stickButton.isHidden = true
-        stickButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stickButton)
+        toolbarStack.orientation = .horizontal
+        toolbarStack.alignment = .centerY
+        toolbarStack.spacing = SplitMetrics.paneButtonSpacing
+        toolbarStack.edgeInsets = NSEdgeInsets(top: 3, left: 5, bottom: 3, right: 5)
+        toolbarStack.detachesHiddenViews = true
+        toolbarStack.translatesAutoresizingMaskIntoConstraints = false
+        toolbarPill.addSubview(toolbarStack)
 
-        // 3. Unsplit Button (leading of buttons)
-        let unsplitImage = NSImage(
-            systemSymbolName: "arrow.up.forward.app",
-            accessibilityDescription: "Unsplit: Open in standalone tab"
+        func configureButton(_ button: NSButton, symbol: String, label: String, toolTip: String, action: Selector) {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            button.imagePosition = .imageOnly
+            button.isBordered = false
+            button.bezelStyle = .regularSquare
+            button.contentTintColor = .labelColor
+            button.target = self
+            button.action = action
+            button.toolTip = toolTip
+            button.setAccessibilityLabel(label)
+            button.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
+                button.heightAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide)
+            ])
+            toolbarStack.addArrangedSubview(button)
+        }
+
+        // 1. Toggle orientation (Side by Side <-> Stacked / Horizontal)
+        configureButton(
+            layoutButton,
+            symbol: "rectangle.split.1x2",
+            label: "Switch split orientation",
+            toolTip: "Arrange Stacked (Top & Bottom)",
+            action: #selector(toggleOrientation)
         )
-        unsplitButton.image = unsplitImage
-        unsplitButton.imagePosition = .imageOnly
-        unsplitButton.isBordered = false
-        unsplitButton.bezelStyle = .regularSquare
-        unsplitButton.contentTintColor = .secondaryLabelColor
-        unsplitButton.target = self
-        unsplitButton.action = #selector(unsplit)
-        unsplitButton.toolTip = "Unsplit: Open in standalone tab"
-        unsplitButton.isHidden = true
-        unsplitButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(unsplitButton)
+
+        // 2. Unsplit Button
+        configureButton(
+            unsplitButton,
+            symbol: "arrow.up.forward.app",
+            label: "Unsplit: Open in standalone tab",
+            toolTip: "Unsplit: Open in standalone tab",
+            action: #selector(unsplit)
+        )
+
+        // 3. Stick Button
+        configureButton(
+            stickButton,
+            symbol: "pin",
+            label: "Stick this pane",
+            toolTip: "Stick this pane (keep open while switching other tabs)",
+            action: #selector(toggleStick)
+        )
+
+        // 4. Close Button
+        configureButton(
+            closeButton,
+            symbol: "xmark",
+            label: "Close this pane",
+            toolTip: "Close this pane",
+            action: #selector(close)
+        )
 
         NSLayoutConstraint.activate([
-            closeButton.topAnchor.constraint(equalTo: topAnchor, constant: SplitMetrics.paneCloseButtonInset),
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -SplitMetrics.paneCloseButtonInset),
-            closeButton.widthAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
-            closeButton.heightAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
+            toolbarPill.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            toolbarPill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            toolbarPill.heightAnchor.constraint(equalToConstant: 26),
 
-            stickButton.topAnchor.constraint(equalTo: topAnchor, constant: SplitMetrics.paneCloseButtonInset),
-            stickButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -SplitMetrics.paneButtonSpacing),
-            stickButton.widthAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
-            stickButton.heightAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
-
-            unsplitButton.topAnchor.constraint(equalTo: topAnchor, constant: SplitMetrics.paneCloseButtonInset),
-            unsplitButton.trailingAnchor.constraint(equalTo: stickButton.leadingAnchor, constant: -SplitMetrics.paneButtonSpacing),
-            unsplitButton.widthAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide),
-            unsplitButton.heightAnchor.constraint(equalToConstant: SplitMetrics.paneCloseButtonSide)
+            toolbarStack.topAnchor.constraint(equalTo: toolbarPill.topAnchor),
+            toolbarStack.bottomAnchor.constraint(equalTo: toolbarPill.bottomAnchor),
+            toolbarStack.leadingAnchor.constraint(equalTo: toolbarPill.leadingAnchor),
+            toolbarStack.trailingAnchor.constraint(equalTo: toolbarPill.trailingAnchor)
         ])
+    }
+
+    func setSplitGrid(_ grid: SplitLayout.Grid) {
+        currentGrid = grid
+        let switchToSideBySide = (grid == .stacked)
+        let symbol = switchToSideBySide ? "rectangle.split.2x1" : "rectangle.split.1x2"
+        let tip = switchToSideBySide ? "Arrange Side by Side" : "Arrange Stacked (Top & Bottom)"
+        layoutButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        layoutButton.toolTip = tip
+        layoutButton.setAccessibilityLabel(tip)
+    }
+
+    /// True while WebKit's native Web Inspector has docked a sibling `WKWebView`
+    /// directly inside this pane; in that state WebKit owns both frames.
+    private var hasDockedInspector: Bool {
+        subviews.contains { $0 !== webView && $0 is WKWebView }
+    }
+
+    /// Keeps the hosted webpage matched to this pane's revised bounds after
+    /// split resizes, divider drags, or layout switches, without fighting a
+    /// docked Web Inspector.
+    func syncWebViewFrameIfNeeded() {
+        guard let webView, webView.superview === self, !hasDockedInspector else { return }
+        if webView.frame != bounds {
+            webView.frame = bounds
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        syncWebViewFrameIfNeeded()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncWebViewFrameIfNeeded()
     }
 
     /// Puts the tab's page in this pane, creating the web view if the tab has
@@ -123,9 +184,17 @@ final class SplitPaneView: NSView {
     /// Every pane of a visible split is a live page, which is the whole point of
     /// the feature: a pane showing a suspended tab's placeholder while its
     /// neighbour renders would be worse than not splitting at all.
-    func adopt(_ webView: WKWebView, document: NSView? = nil) {
-        if webView !== self.webView {
-            self.webView?.removeFromSuperview()
+    func adopt(
+        _ webView: WKWebView,
+        document: NSView? = nil,
+        failure: NavigationFailure? = nil,
+        url: URL? = nil,
+        onRetry: (() -> Void)? = nil
+    ) {
+        if webView !== self.webView || webView.superview !== self {
+            if self.webView !== webView {
+                self.webView?.removeFromSuperview()
+            }
             self.webView = webView
 
             // The native inspector resizes this page and its docked sibling.
@@ -134,14 +203,16 @@ final class SplitPaneView: NSView {
             webView.translatesAutoresizingMaskIntoConstraints = true
             webView.autoresizingMask = [.width, .height]
             webView.frame = bounds
-            addSubview(webView, positioned: .below, relativeTo: unsplitButton)
+            addSubview(webView, positioned: .below, relativeTo: toolbarPill)
+        } else {
+            syncWebViewFrameIfNeeded()
         }
         if document !== documentView {
             documentView?.removeFromSuperview()
             documentView = document
             if let document {
                 document.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(document, positioned: .below, relativeTo: unsplitButton)
+                addSubview(document, positioned: .below, relativeTo: toolbarPill)
                 NSLayoutConstraint.activate([
                     document.topAnchor.constraint(equalTo: topAnchor),
                     document.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -150,6 +221,29 @@ final class SplitPaneView: NSView {
                 ])
             }
         }
+        if let failure {
+            let page = errorPage ?? makeErrorPage()
+            errorPage = page
+            page.configure(with: failure, url: url)
+            page.onRetry = onRetry
+            page.isHidden = false
+        } else {
+            errorPage?.isHidden = true
+        }
+    }
+
+    private func makeErrorPage() -> ErrorPageView {
+        let page = ErrorPageView()
+        page.translatesAutoresizingMaskIntoConstraints = false
+        page.isHidden = true
+        addSubview(page, positioned: .below, relativeTo: toolbarPill)
+        NSLayoutConstraint.activate([
+            page.topAnchor.constraint(equalTo: topAnchor),
+            page.leadingAnchor.constraint(equalTo: leadingAnchor),
+            page.trailingAnchor.constraint(equalTo: trailingAnchor),
+            page.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        return page
     }
 
     /// A tab's document viewer, shown over its page while the tab has one.
@@ -160,7 +254,7 @@ final class SplitPaneView: NSView {
         releaseWebView()
         documentView = view
         view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(view, positioned: .below, relativeTo: unsplitButton)
+        addSubview(view, positioned: .below, relativeTo: toolbarPill)
         NSLayoutConstraint.activate([
             view.topAnchor.constraint(equalTo: topAnchor), view.bottomAnchor.constraint(equalTo: bottomAnchor),
             view.leadingAnchor.constraint(equalTo: leadingAnchor), view.trailingAnchor.constraint(equalTo: trailingAnchor)
@@ -174,6 +268,7 @@ final class SplitPaneView: NSView {
         webView = nil
         documentView?.removeFromSuperview()
         documentView = nil
+        errorPage?.isHidden = true
     }
 
     func setFocused(_ focused: Bool) {
@@ -189,9 +284,18 @@ final class SplitPaneView: NSView {
             systemSymbolName: sticky ? "pin.fill" : "pin",
             accessibilityDescription: sticky ? "Unstick this pane" : "Stick this pane"
         )
-        stickButton.contentTintColor = sticky ? .controlAccentColor : .secondaryLabelColor
+        stickButton.contentTintColor = sticky ? .controlAccentColor : .labelColor
         stickButton.toolTip = sticky ? "Unstick this pane" : "Stick this pane (keep open while switching other tabs)"
-        stickButton.isHidden = !sticky && !isHovered
+        updateToolbarVisibility()
+    }
+
+    private func updateToolbarVisibility() {
+        let shouldShow = isHovered || isSticky
+        toolbarPill.isHidden = !shouldShow
+        layoutButton.isHidden = !isHovered
+        unsplitButton.isHidden = !isHovered
+        closeButton.isHidden = !isHovered
+        stickButton.isHidden = !shouldShow
     }
 
     /// A semantic colour resolved into a layer has to be resolved again when the
@@ -201,6 +305,7 @@ final class SplitPaneView: NSView {
         super.updateLayer()
         layer?.backgroundColor = Style.Colors.pageFill.cgColor
         layer?.borderColor = isFocused ? SplitMetrics.focusOutlineColor.cgColor : NSColor.clear.cgColor
+        toolbarPill.layer?.borderColor = Style.Colors.hairline.cgColor
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -224,16 +329,16 @@ final class SplitPaneView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
-        closeButton.isHidden = false
-        unsplitButton.isHidden = false
-        stickButton.isHidden = false
+        updateToolbarVisibility()
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        closeButton.isHidden = true
-        unsplitButton.isHidden = true
-        stickButton.isHidden = !isSticky
+        updateToolbarVisibility()
+    }
+
+    @objc private func toggleOrientation() {
+        onToggleOrientation?()
     }
 
     @objc private func close() {

@@ -25,6 +25,8 @@ final class SplitContainerView: NSView {
     var onToggleStickPane: ((Tab.ID) -> Void)?
     /// Separates a pane into a standalone tab (unsplit).
     var onUnsplitPane: ((Tab.ID) -> Void)?
+    /// Toggles split orientation (Side by Side <-> Stacked / Horizontal).
+    var onToggleOrientation: (() -> Void)?
     /// Double-click on divider or command to equalize split panes.
     var onEqualize: (([Int]) -> Void)?
     /// A divider was dragged. Carries the whole layout, because the proportions
@@ -86,7 +88,14 @@ final class SplitContainerView: NSView {
             }
             guard let pane = panes[id], let tab = byID[id] else { continue }
             tab.markActive()
-            pane.adopt(tab.webView(), document: tab.contentOverlay)
+            pane.adopt(
+                tab.webView(),
+                document: tab.contentOverlay,
+                failure: tab.failure,
+                url: tab.displayURL,
+                onRetry: { [weak tab] in tab?.reload() }
+            )
+            pane.setSplitGrid(layout.grid)
             pane.setSticky(isSticky?(id) ?? false)
         }
 
@@ -164,6 +173,7 @@ final class SplitContainerView: NSView {
             pane.onClose = { [weak self] in self?.onClosePane?(id) }
             pane.onToggleStick = { [weak self] in self?.onToggleStickPane?(id) }
             pane.onUnsplit = { [weak self] in self?.onUnsplitPane?(id) }
+            pane.onToggleOrientation = { [weak self] in self?.onToggleOrientation?() }
             panes[id] = pane
             return pane
 
@@ -171,10 +181,11 @@ final class SplitContainerView: NSView {
             let splitView = PaneSplitView(axis: axis, path: path)
             splitView.delegate = self
             splitView.onEqualize = { [weak self] path in self?.onEqualize?(path) }
+            // Record pre-order so `layout()` sizes outer splits before nested inner splits.
+            splitViews.append(splitView)
             for (index, child) in children.enumerated() {
                 splitView.addArrangedSubview(makeView(for: child, path: path + [index]))
             }
-            splitViews.append(splitView)
             return splitView
         }
     }
@@ -193,6 +204,7 @@ final class SplitContainerView: NSView {
         defer { isApplyingShares = false }
 
         for splitView in splitViews {
+            guard !splitView.isTrackingDivider else { continue }
             guard case .split(_, let children, _) = splitLayout.node(at: splitView.path) else { continue }
             guard children.count == splitView.arrangedSubviews.count else { continue }
 
@@ -203,9 +215,17 @@ final class SplitContainerView: NSView {
             var offset: CGFloat = 0
             for index in 0..<(children.count - 1) {
                 offset += content * children[index].share
-                splitView.setPosition(offset, ofDividerAt: index)
+                let current = splitView.isVertical
+                    ? splitView.arrangedSubviews[index].frame.maxX
+                    : splitView.arrangedSubviews[index].frame.maxY
+                if abs(current - offset) > 0.5 {
+                    splitView.setPosition(offset, ofDividerAt: index)
+                }
                 offset += splitView.dividerThickness
             }
+        }
+        for pane in panes.values {
+            pane.syncWebViewFrameIfNeeded()
         }
     }
 
@@ -286,9 +306,10 @@ extension SplitContainerView: NSSplitViewDelegate {
         ofSubviewAt dividerIndex: Int
     ) -> CGFloat {
         guard let pane = splitView as? PaneSplitView, pane.isTrackingDivider else { return proposedPosition }
-        // Smart snapping: Snap to exact 50/50 center when within 14pt threshold
+        // Smart snapping: Snap to exact 50/50 center on two-pane splits when within 14pt threshold
+        guard splitView.arrangedSubviews.count == 2 else { return proposedPosition }
         let total = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
-        let center = total / 2.0
+        let center = (total - splitView.dividerThickness) / 2.0
         if abs(proposedPosition - center) < 14.0 {
             return center
         }

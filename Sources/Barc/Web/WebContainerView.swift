@@ -122,8 +122,32 @@ final class WebContainerView: NSView {
     /// The view on top for the tab: its document if it has one, else its page.
     var visibleContent: NSView? { currentDocument ?? current }
 
+    private var hasDockedInspector: Bool {
+        subviews.contains { $0 !== current && $0 is WKWebView }
+    }
+
+    private func syncWebViewFrameIfNeeded() {
+        guard let current, current.superview === self, !hasDockedInspector else { return }
+        if current.frame != bounds {
+            current.frame = bounds
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        syncWebViewFrameIfNeeded()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncWebViewFrameIfNeeded()
+    }
+
     private func swapWebView(_ webView: WKWebView?) {
-        guard webView !== current else { return }
+        guard webView !== current || webView?.superview !== self else {
+            syncWebViewFrameIfNeeded()
+            return
+        }
 
         current?.removeFromSuperview()
         current = webView
