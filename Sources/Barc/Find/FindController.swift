@@ -16,7 +16,9 @@ final class FindController: FindBarViewDelegate {
     private static let typingDelay = Duration.milliseconds(120)
 
     private let session: BrowserSession
-    private let bar = FindBarView()
+    /// Built the first time Find is opened.
+    private var bar: FindBarView?
+    private weak var host: NSView?
     private let scrollbarMarks = FindScrollbarMarksView()
     private var state = FindState()
 
@@ -25,7 +27,7 @@ final class FindController: FindBarViewDelegate {
     private var navigationCancellable: AnyCancellable?
     private var searchTask: Task<Void, Never>?
 
-    var isVisible: Bool { !bar.isHidden }
+    var isVisible: Bool { bar?.isHidden == false }
 
     /// Cmd-F is only meaningful when there is a page to search.
     var canFind: Bool { webView != nil }
@@ -37,22 +39,15 @@ final class FindController: FindBarViewDelegate {
         self.session = session
     }
 
-    /// Adds the bar and the scrollbar marks ruler to the content container.
+    /// Adds the scrollbar marks ruler to the content container, where the bar
+    /// joins it when it is first wanted.
     func install(in host: NSView) {
-        bar.delegate = self
-        bar.isHidden = true
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(bar)
-
+        self.host = host
         scrollbarMarks.translatesAutoresizingMaskIntoConstraints = false
         scrollbarMarks.isHidden = true
         host.addSubview(scrollbarMarks)
 
         NSLayoutConstraint.activate([
-            bar.topAnchor.constraint(equalTo: host.topAnchor, constant: 12),
-            bar.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -16),
-            bar.leadingAnchor.constraint(greaterThanOrEqualTo: host.leadingAnchor, constant: 12),
-
             scrollbarMarks.topAnchor.constraint(equalTo: host.topAnchor),
             scrollbarMarks.bottomAnchor.constraint(equalTo: host.bottomAnchor),
             scrollbarMarks.trailingAnchor.constraint(equalTo: host.trailingAnchor),
@@ -78,12 +73,28 @@ final class FindController: FindBarViewDelegate {
         syncWebView()
     }
 
+    private func makeBar(in host: NSView) -> FindBarView {
+        let bar = FindBarView()
+        bar.delegate = self
+        bar.isHidden = true
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(bar, positioned: .below, relativeTo: scrollbarMarks)
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: host.topAnchor, constant: 12),
+            bar.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -16),
+            bar.leadingAnchor.constraint(greaterThanOrEqualTo: host.leadingAnchor, constant: 12)
+        ])
+        return bar
+    }
+
     // MARK: - Commands
 
     /// Cmd-F. Reopening on the same page re-runs the term, which is what makes
     /// Cmd-F feel like "show me that again" rather than "start over".
     func show() {
-        guard canFind else { return }
+        guard canFind, let host else { return }
+        let bar = bar ?? makeBar(in: host)
+        self.bar = bar
         bar.isHidden = false
         bar.update(with: state)
         bar.focus()
@@ -97,7 +108,7 @@ final class FindController: FindBarViewDelegate {
     func dismiss() {
         searchTask?.cancel()
         searchTask = nil
-        guard !bar.isHidden else { return }
+        guard let bar, !bar.isHidden else { return }
         bar.isHidden = true
         state.clearOutcome()
         bar.update(with: state)
@@ -126,7 +137,7 @@ final class FindController: FindBarViewDelegate {
                 _ = try NSRegularExpression(pattern: query, options: matchesCase ? [] : [.caseInsensitive])
             } catch {
                 state.recordInvalidRegex()
-                bar.update(with: state)
+                bar?.update(with: state)
                 scrollbarMarks.clear()
                 return
             }
@@ -166,11 +177,11 @@ final class FindController: FindBarViewDelegate {
                         total: result.count,
                         positions: result.positions
                     )
-                    self.bar.update(with: self.state)
+                    self.bar?.update(with: self.state)
                     self.scrollbarMarks.update(positions: result.positions, activeIndex: activeIndex)
                 } else {
                     self.state.record(matchFound: false, current: 0, total: 0, positions: [])
-                    self.bar.update(with: self.state)
+                    self.bar?.update(with: self.state)
                     self.scrollbarMarks.clear()
                 }
             } else {
@@ -207,15 +218,15 @@ final class FindController: FindBarViewDelegate {
                         total: scan.count,
                         positions: scan.positions
                     )
-                    self.bar.update(with: self.state)
+                    self.bar?.update(with: self.state)
                     self.scrollbarMarks.update(positions: scan.positions, activeIndex: self.state.currentMatchIndex)
                 } else if matchFound {
                     self.state.record(matchFound: true)
-                    self.bar.update(with: self.state)
+                    self.bar?.update(with: self.state)
                     self.scrollbarMarks.clear()
                 } else {
                     self.state.record(matchFound: false, current: 0, total: 0, positions: [])
-                    self.bar.update(with: self.state)
+                    self.bar?.update(with: self.state)
                     self.scrollbarMarks.clear()
                 }
             }
@@ -237,7 +248,7 @@ final class FindController: FindBarViewDelegate {
 
         let activeIndex = bestIdx + 1
         state.setCurrentMatchIndex(activeIndex)
-        bar.update(with: state)
+        bar?.update(with: state)
         scrollbarMarks.update(positions: positions, activeIndex: activeIndex)
 
         Task {
@@ -290,7 +301,7 @@ final class FindController: FindBarViewDelegate {
         searchTask?.cancel()
         searchTask = nil
         state.clearOutcome()
-        bar.update(with: state)
+        bar?.update(with: state)
         scrollbarMarks.clear()
     }
 

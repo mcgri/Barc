@@ -112,11 +112,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     var isTabOverviewOpen: Bool { tabOverviewController?.isOpen ?? false }
     private var cancellables: Set<AnyCancellable> = []
 
-    init(session: BrowserSession, commandSettings: Settings = .shared) {
+    /// - Parameter holdsFirstPage: leave the active tab's web view until
+    ///   `releaseFirstPage()`, so a launching window appears first.
+    init(session: BrowserSession, commandSettings: Settings = .shared, holdsFirstPage: Bool = false) {
         self.commandSettings = commandSettings
         self.session = session
         self.sidebar = SidebarViewController(session: session)
-        self.content = WebContentViewController(session: session)
+        self.content = WebContentViewController(session: session, holdsFirstPage: holdsFirstPage)
         self.webPanel = WebPanelViewController(store: .shared)
 
         let window = BrowserWindow(
@@ -645,6 +647,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             Settings.shared.sidebarWidth = width
         }
     }
+
+    func releaseFirstPage() { content.releaseFirstPage() }
 
     /// Puts the buttons the layout asks for on the bar, in its order.
     func applyToolbarLayout() {

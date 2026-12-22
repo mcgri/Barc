@@ -40,7 +40,20 @@ final class ExtensionManager: NSObject {
         var id: UUID { record.id }
     }
 
-    let controller: WKWebExtensionController
+    /// Made on first use. With no extension installed nothing asks for it, and
+    /// launch does not pay for an engine that has nothing to run.
+    private(set) lazy var controller: WKWebExtensionController = {
+        let controller = WKWebExtensionController(configuration: controllerConfiguration)
+        controller.delegate = self
+        hasController = true
+        if let windowAdapter {
+            controller.didOpenWindow(windowAdapter)
+            controller.didFocusWindow(windowAdapter)
+        }
+        return controller
+    }()
+    private(set) var hasController = false
+    private let controllerConfiguration: WKWebExtensionController.Configuration
     private(set) var records: [InstalledExtension] = []
     private var extensions: [UUID: WKWebExtension] = [:]
     private var contexts: [UUID: WKWebExtensionContext] = [:]
@@ -66,9 +79,8 @@ final class ExtensionManager: NSObject {
     init(index: ExtensionIndex = ExtensionIndex(),
          controllerConfiguration: WKWebExtensionController.Configuration = .init(identifier: ExtensionManager.controllerIdentifier)) {
         self.index = index
-        controller = WKWebExtensionController(configuration: controllerConfiguration)
+        self.controllerConfiguration = controllerConfiguration
         super.init()
-        controller.delegate = self
         records = index.load()
     }
 
@@ -83,8 +95,11 @@ final class ExtensionManager: NSObject {
         session.changes
             .sink { [weak self] change in self?.sessionChanged(change) }
             .store(in: &cancellables)
-        controller.didOpenWindow(windowAdapter!)
-        controller.didFocusWindow(windowAdapter)
+        // An engine made later is told about the window as it is made.
+        if hasController {
+            controller.didOpenWindow(windowAdapter!)
+            controller.didFocusWindow(windowAdapter)
+        }
         ExtensionSidebarService.shared.presents = { [weak self] id in
             guard let self, let context = self.contexts[id] else { return nil }
             let entry = self.entries.first { $0.id == id }
@@ -363,14 +378,14 @@ final class ExtensionManager: NSObject {
         case .activeTab:
             let previous = activeTabID.flatMap { adapters[$0] }
             activeTabID = session?.activeTab?.id
-            if let tab = session?.activeTab, visibleTabs.contains(where: { $0 === tab }) {
+            if hasController, let tab = session?.activeTab, visibleTabs.contains(where: { $0 === tab }) {
                 controller.didActivateTab(adapter(for: tab), previousActiveTab: previous)
             }
             // A panel's page can be set per tab, so the tab changing may mean
             // a different page, or none.
             ExtensionSidebarService.shared.activeTabChanged()
         case .tab(let tab):
-            if let adapter = adapters[tab.id] {
+            if hasController, let adapter = adapters[tab.id] {
                 controller.didChangeTabProperties([.title, .URL, .loading], for: adapter)
             }
         case .bookmarks:
@@ -382,12 +397,12 @@ final class ExtensionManager: NSObject {
         let current = visibleTabs
         let currentIDs = current.map(\.id)
         let known = Set(knownTabs)
-        for tab in current where !known.contains(tab.id) {
+        for tab in current where hasController && !known.contains(tab.id) {
             controller.didOpenTab(adapter(for: tab))
         }
         let stillHere = Set(currentIDs)
         for id in knownTabs where !stillHere.contains(id) {
-            if let adapter = adapters[id] {
+            if hasController, let adapter = adapters[id] {
                 controller.didCloseTab(adapter, windowIsClosing: false)
             }
             adapters[id] = nil

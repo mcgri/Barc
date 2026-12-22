@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
 use std::io::Write;
-use std::os::raw::c_char;
+use std::os::fd::AsRawFd;
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,6 +191,49 @@ fn compute_dir_fingerprint(paths: &[std::path::PathBuf], load_cosmetics: bool) -
     hash
 }
 
+extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+}
+
+/// A cache file mapped read-only. The engine copies what it needs out of it, so
+/// reading the file into memory first held its 5 MB twice.
+///
+/// Safe to map because a cache file is never written in place: it is renamed
+/// into position complete, and an old one is only ever unlinked.
+struct MappedFile {
+    start: *mut c_void,
+    len: usize,
+}
+
+impl MappedFile {
+    const PROT_READ: c_int = 1;
+    const MAP_PRIVATE: c_int = 2;
+
+    fn open(path: &Path) -> Option<Self> {
+        let file = fs::File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let start = unsafe {
+            mmap(std::ptr::null_mut(), len, Self::PROT_READ, Self::MAP_PRIVATE, file.as_raw_fd(), 0)
+        };
+        // MAP_FAILED is -1.
+        (start as isize != -1).then_some(Self { start, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.start as *const u8, self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        unsafe { munmap(self.start, self.len) };
+    }
+}
+
 fn load_dir_rules(dir: &Path, load_cosmetics: bool) -> Option<BarcAdblockEngine> {
     let active_manifest = fs::read_to_string(dir.join("active-lists.txt"))
         .ok()
@@ -230,9 +274,9 @@ fn load_dir_rules(dir: &Path, load_cosmetics: bool) -> Option<BarcAdblockEngine>
 
     // Fast path: deserialize prebuilt FlatBuffer directly (~2 ms, ~6-10 MB RAM,
     // avoiding the ~35 MB peak from parsing raw EasyList text inside NetworkProcess).
-    if let Ok(bytes) = fs::read(&cache_path) {
+    if let Some(cache) = MappedFile::open(&cache_path) {
         let mut engine = Engine::default();
-        if engine.deserialize(&bytes).is_ok() {
+        if engine.deserialize(cache.bytes()).is_ok() {
             return Some(BarcAdblockEngine {
                 engine,
                 rule_count: 0,
@@ -570,6 +614,39 @@ mod tests {
 
         assert_eq!(barc_adblock_blocked_count(eng), 1);
         barc_adblock_free(eng);
+    }
+
+    #[test]
+    fn reloads_from_its_cache_and_survives_a_damaged_one() {
+        let dir = std::env::temp_dir().join(format!("barc-core-cache-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("list.txt"), "||doubleclick.net^\n").unwrap();
+        let [ad, page, kind] = ["https://ad.doubleclick.net/x.js", "https://example.com/", "script"]
+            .map(|text| CString::new(text).unwrap());
+        let blocks = |engine: &BarcAdblockEngine| {
+            barc_adblock_should_block(engine, ad.as_ptr(), page.as_ptr(), kind.as_ptr())
+        };
+        let cache_files = || {
+            fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dat")).collect::<Vec<_>>()
+        };
+
+        let parsed = load_dir_rules(&dir, false).unwrap();
+        assert!(parsed.rule_count > 0 && blocks(&parsed));
+        assert_eq!(cache_files().len(), 1);
+
+        // From the cache: it carries no rule count, and blocks the same.
+        let cached = load_dir_rules(&dir, false).unwrap();
+        assert!(cached.rule_count == 0 && blocks(&cached));
+
+        // Neither a truncated nor an empty cache may lose the rules.
+        for damage in [&b"not a cache"[..], &b""[..]] {
+            fs::write(&cache_files()[0], damage).unwrap();
+            let recovered = load_dir_rules(&dir, false).unwrap();
+            assert!(recovered.rule_count > 0 && blocks(&recovered));
+        }
+        assert!(blocks(&load_dir_rules(&dir, false).unwrap()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
