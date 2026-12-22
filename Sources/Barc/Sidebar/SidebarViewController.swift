@@ -40,7 +40,8 @@ final class SidebarViewController: NSViewController {
     private let nowPlayingView = SidebarNowPlayingView()
     /// The archive, shown in place of the pins and the tab list. Held rather
     /// than built on demand so its scroll position survives being left.
-    private let archiveList = ArchiveListView()
+    /// Built the first time the archive is opened.
+    private var archiveList: ArchiveListView?
     /// The footer's Archive button, so it can be shown as on while the archive
     /// is what the sidebar is displaying. Weak: the footer owns it, and rebuilds
     /// it whenever its actions are set.
@@ -411,15 +412,6 @@ final class SidebarViewController: NSViewController {
             self?.diaFooter.actionAnchor(labelled: "Downloads")
         }
 
-        // The archive takes the pins' and the tab list's place in this stack
-        // rather than sitting over it: the sidebar is one surface, and what it
-        // is showing is what it draws.
-        archiveList.isHidden = true
-        archiveList.onRestore = { [weak self] record in self?.restoreFromArchive(record) }
-        archiveList.onForget = { [weak self] record in self?.confirmForgetFromArchive(record) }
-        archiveList.onClear = { [weak self] in self?.confirmClearArchive() }
-        archiveList.onRestoreAll = { [weak self] in self?.restoreWholeArchive() }
-
         // Everything above the footer lives in one stack of its own, because a
         // space switch moves it as a unit. Transforming four sibling views in
         // step is four chances for them to drift apart, and AppKit will happily
@@ -430,7 +422,7 @@ final class SidebarViewController: NSViewController {
         browserControls.translatesAutoresizingMaskIntoConstraints = false
 
         let identity = spaceIdentity
-        let contentStack = NSStackView(views: [pinnedTiles, identity, scrollView, archiveList])
+        let contentStack = NSStackView(views: [pinnedTiles, identity, scrollView])
         contentStack.orientation = .vertical
         // The bands of the sidebar -- title, shortcuts, tabs -- are different
         // kinds of thing, so the space between them is the gutter rather than
@@ -485,7 +477,6 @@ final class SidebarViewController: NSViewController {
             diaHeader.widthAnchor.constraint(equalTo: stack.widthAnchor),
             browserControls.widthAnchor.constraint(equalTo: stack.widthAnchor),
             scrollView.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
-            archiveList.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
             pinnedTiles.leadingAnchor.constraint(
                 equalTo: contentStack.leadingAnchor,
                 constant: Style.Metrics.sidebarInset
@@ -1882,16 +1873,32 @@ final class SidebarViewController: NSViewController {
     /// back land somewhere the user can see.
     func setArchiveVisible(_ visible: Bool) {
         guard visible != isShowingArchive else { return }
+        if visible, archiveList == nil { archiveList = makeArchiveList() }
         isShowingArchive = visible
         pinnedTiles.isHidden = visible
         scrollView.isHidden = visible
-        archiveList.isHidden = !visible
+        archiveList?.isHidden = !visible
         archiveButton?.isActive = visible
         diaFooter.isShowingArchive = visible
         if visible { reloadArchive() }
     }
 
     func toggleArchive() { setArchiveVisible(!isShowingArchive) }
+
+    /// The archive takes the pins' and the tab list's place in their stack
+    /// rather than sitting over it: the sidebar is one surface, and what it is
+    /// showing is what it draws.
+    private func makeArchiveList() -> ArchiveListView? {
+        guard let stack = switchingContent as? NSStackView else { return nil }
+        let list = ArchiveListView()
+        list.onRestore = { [weak self] record in self?.restoreFromArchive(record) }
+        list.onForget = { [weak self] record in self?.confirmForgetFromArchive(record) }
+        list.onClear = { [weak self] in self?.confirmClearArchive() }
+        list.onRestoreAll = { [weak self] in self?.restoreWholeArchive() }
+        stack.addArrangedSubview(list)
+        list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return list
+    }
 
     @objc private func toggleArchiveFromMenu() { toggleArchive() }
 
@@ -1907,11 +1914,14 @@ final class SidebarViewController: NSViewController {
     /// The rows carry no space name for the same reason: every one of them is
     /// from the space whose sidebar they are being shown in.
     private func reloadArchive() {
-        archiveList.show(
-            session.archivedTabs(in: shownSpace)
-                .map { ArchiveListView.Entry(record: $0, spaceName: nil) },
-            isArchivingEnabled: settings.tabArchiveDelay != nil
-        )
+        // A list nobody is looking at is filled when it is opened.
+        if isShowingArchive {
+            archiveList?.show(
+                session.archivedTabs(in: shownSpace)
+                    .map { ArchiveListView.Entry(record: $0, spaceName: nil) },
+                isArchivingEnabled: settings.tabArchiveDelay != nil
+            )
+        }
         refreshArchiveBadge()
     }
 

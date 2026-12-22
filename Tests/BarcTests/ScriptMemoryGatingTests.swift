@@ -143,7 +143,7 @@ struct ScriptMemoryGatingTests {
         preferences.listOverrides = Dictionary(uniqueKeysWithValues: FilterList.all.map { ($0.id, $0.id == "easylist") })
         settings.contentBlocking = preferences
         let ruleStore = try #require(WKContentRuleListStore(url: directory.appending(path: "compiled")))
-        let blocker = ContentBlocker(settings: settings, store: FilterListStore(directory: directory), ruleStore: ruleStore)
+        let blocker = ContentBlocker(settings: settings, store: FilterListStore(directory: directory), ruleStore: ruleStore, networkProcessAdblockActive: false)
         let controller = WKUserContentController()
         blocker.attach(controller)
         for (hide, expected) in [(true, 3), (false, 2), (true, 3)] {
@@ -159,5 +159,68 @@ struct ScriptMemoryGatingTests {
             }
             #expect(count == expected)
         }
+    }
+
+    @Test func networkProcessAdblockStillCompilesCosmeticAndCustomLists() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "blocker-rust-cosmetic-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("! Fixture\n##.generic\nexample.com##.specific\n||ads.example^\n@@||trusted.example^$elemhide\n@@||allowed.example^".utf8)
+            .write(to: directory.appending(path: "easylist.txt"))
+        let customID = UUID()
+        try Data("! Custom\ncustom.example##.banner\n||tracker.custom^".utf8)
+            .write(to: directory.appending(path: "custom-\(customID.uuidString).txt"))
+
+        let settings = settings()
+        settings.autoUpdatesFilterLists = false
+        var preferences = ContentBlockingPreferences()
+        preferences.listOverrides = Dictionary(uniqueKeysWithValues: FilterList.all.map { ($0.id, $0.id == "easylist") })
+        settings.contentBlocking = preferences
+        settings.customFilterLists = [
+            CustomFilterList(id: customID, name: "Custom", url: URL(string: "https://example.invalid/custom.txt")!, isEnabled: true)
+        ]
+
+        let ruleStore = try #require(WKContentRuleListStore(url: directory.appending(path: "compiled")))
+        let blocker = ContentBlocker(
+            settings: settings,
+            store: FilterListStore(directory: directory),
+            ruleStore: ruleStore,
+            networkProcessAdblockActive: true
+        )
+        let controller = WKUserContentController()
+        blocker.attach(controller)
+
+        // Default hideGenericPageElements == false: keeps site-specific cosmetic + $elemhide exception (2 rules), drops network block/exception & generic cosmetic.
+        blocker.start()
+        for _ in 0..<500 {
+            if case .ready(let count, _) = blocker.statuses["easylist"], count == 2,
+               case .ready(let customCount, _) = blocker.customStatuses[customID], customCount == 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .ready(let specificCount, _) = blocker.statuses["easylist"] else {
+            Issue.record("Built-in cosmetic list did not compile in Rust adblock mode")
+            return
+        }
+        #expect(specificCount == 2)
+        guard case .ready(let customCount, _) = blocker.customStatuses[customID] else {
+            Issue.record("Custom filter list did not compile in Rust adblock mode")
+            return
+        }
+        #expect(customCount == 2)
+
+        // Enabling hideGenericPageElements adds the generic cosmetic rule (3 rules total).
+        settings.hideGenericPageElements = true
+        blocker.preferencesChanged()
+        for _ in 0..<500 {
+            if case .ready(let count, _) = blocker.statuses["easylist"], count == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .ready(let allCosmeticCount, _) = blocker.statuses["easylist"] else {
+            Issue.record("Built-in cosmetic list did not recompile when toggling generic hiding")
+            return
+        }
+        #expect(allCosmeticCount == 3)
     }
 }

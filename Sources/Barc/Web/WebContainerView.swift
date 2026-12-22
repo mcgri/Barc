@@ -15,25 +15,22 @@ final class WebContainerView: NSView {
 
     private weak var current: WKWebView?
     private weak var currentDocument: NSView?
-    private let errorPage = ErrorPageView()
-    private let emptyState = NSStackView()
+    /// Both are built the first time they are shown. A titled button is the
+    /// costliest view here to make, and most windows never show either.
+    private var errorPage: ErrorPageView?
+    private var emptyState: NSStackView?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-
-        buildEmptyState()
-        errorPage.translatesAutoresizingMaskIntoConstraints = false
-        errorPage.isHidden = true
-        addSubview(errorPage)
-        pin(errorPage)
     }
 
     required init?(coder: NSCoder) {
         fatalError("WebContainerView is created in code only")
     }
 
-    private func buildEmptyState() {
+    private func makeEmptyState() -> NSStackView {
+        let emptyState = NSStackView()
         let label = NSTextField(labelWithString: "No tab open")
         label.font = .systemFont(ofSize: 15, weight: .medium)
         label.textColor = .secondaryLabelColor
@@ -46,12 +43,28 @@ final class WebContainerView: NSView {
         emptyState.alignment = .centerX
         emptyState.spacing = 12
         emptyState.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(emptyState)
+        addSubview(emptyState, positioned: .below, relativeTo: nil)
 
         NSLayoutConstraint.activate([
             emptyState.centerXAnchor.constraint(equalTo: centerXAnchor),
             emptyState.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+        return emptyState
+    }
+
+    /// Over the page and its document, under the find bar and anything else
+    /// installed on top of this view.
+    private func makeErrorPage() -> ErrorPageView {
+        let errorPage = ErrorPageView()
+        errorPage.translatesAutoresizingMaskIntoConstraints = false
+        errorPage.isHidden = true
+        if let below = currentDocument ?? current ?? emptyState {
+            addSubview(errorPage, positioned: .above, relativeTo: below)
+        } else {
+            addSubview(errorPage, positioned: .below, relativeTo: nil)
+        }
+        pin(errorPage)
+        return errorPage
     }
 
     private func pin(_ view: NSView) {
@@ -73,14 +86,18 @@ final class WebContainerView: NSView {
         swapWebView(webView)
         swapDocument(document)
 
-        emptyState.isHidden = webView != nil || document != nil
+        let isEmpty = webView == nil && document == nil
+        if isEmpty, emptyState == nil { emptyState = makeEmptyState() }
+        emptyState?.isHidden = !isEmpty
 
         if let failure {
+            let errorPage = errorPage ?? makeErrorPage()
+            self.errorPage = errorPage
             errorPage.configure(with: failure, url: url)
             errorPage.onRetry = onRetry
             reveal(errorPage)
-        } else if !errorPage.isHidden {
-            errorPage.isHidden = true
+        } else {
+            errorPage?.isHidden = true
         }
     }
 
@@ -90,7 +107,13 @@ final class WebContainerView: NSView {
         currentDocument = document
         guard let document else { return }
         document.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(document, positioned: .below, relativeTo: errorPage)
+        if let errorPage {
+            addSubview(document, positioned: .below, relativeTo: errorPage)
+        } else if let current {
+            addSubview(document, positioned: .above, relativeTo: current)
+        } else {
+            addSubview(document, positioned: .below, relativeTo: nil)
+        }
         pin(document)
         reveal(document)
         window?.makeFirstResponder(document)
@@ -112,7 +135,12 @@ final class WebContainerView: NSView {
         webView.translatesAutoresizingMaskIntoConstraints = true
         webView.autoresizingMask = [.width, .height]
         webView.frame = bounds
-        addSubview(webView, positioned: .below, relativeTo: errorPage)
+        if let errorPage {
+            addSubview(webView, positioned: .below, relativeTo: errorPage)
+        } else {
+            // Under everything: the document, the find bar and the toggles.
+            addSubview(webView, positioned: .below, relativeTo: nil)
+        }
         reveal(webView)
         window?.makeFirstResponder(webView)
     }

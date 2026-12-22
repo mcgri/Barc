@@ -54,6 +54,27 @@ struct AdblockRuleConverter: Sendable {
             return output
         }
 
+        /// Keeps only element-hiding (`css-display-none`) rules and whole-page
+        /// `$elemhide`/`$document` exceptions (`url-filter: ".*"` + `if-top-url`).
+        /// Used when custom WebKit's Rust `NetworkProcess` adblocker handles
+        /// network URL blocking, avoiding tens of megabytes of URL DFAs per tab.
+        func cosmeticOnly() -> Output {
+            var output = self
+            let hasCosmetic = output.rules.contains { $0.actionType == "css-display-none" }
+            guard hasCosmetic else {
+                output.rules.removeAll()
+                return output
+            }
+            output.rules.removeAll { rule in
+                if rule.actionType == "css-display-none" { return false }
+                if rule.actionType == "ignore-previous-rules", rule.urlFilter == ".*", rule.ifTopURL != nil {
+                    return false
+                }
+                return true
+            }
+            return output
+        }
+
         /// The JSON WebKit compiles.
         func encoded() throws -> String {
             let data = try JSONSerialization.data(withJSONObject: rules.map(\.json), options: [])

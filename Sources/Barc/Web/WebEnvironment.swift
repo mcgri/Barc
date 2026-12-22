@@ -93,6 +93,14 @@ final class WebEnvironment {
         return store
     }
 
+    /// Boots WebKit's network process with the store the first page will use.
+    /// Asking for its identifier is what starts it.
+    func warmNetworkProcess(for identity: Space.Identity) {
+        let store = dataStore(for: identity)
+        guard store.responds(to: Selector(("_networkProcessIdentifier"))) else { return }
+        _ = store.value(forKey: "_networkProcessIdentifier")
+    }
+
     func identity(for store: WKWebsiteDataStore) -> Space.Identity? {
         stores.first(where: { $0.value === store })?.key
     }

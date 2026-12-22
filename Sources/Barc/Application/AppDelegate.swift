@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let session = BrowserSession(database: database)
         self.session = session
         Metrics.reportLaunchIfRequested(stage: "session-restored")
+        WebEnvironment.shared.warmNetworkProcess(for: session.activeSpace.identity)
 
         let syncCoordinator = SyncCoordinator(session: session, database: database)
         self.syncCoordinator = syncCoordinator
@@ -102,11 +103,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         )
 
         Metrics.reportLaunchIfRequested(stage: "menus-built")
-        let controller = BrowserWindowController(session: session)
+        let controller = BrowserWindowController(session: session, holdsFirstPage: true)
         Metrics.reportLaunchIfRequested(stage: "window-built")
         mainWindowController = controller
         controller.showWindow(nil)
         Metrics.reportLaunchIfRequested(stage: "window-ordered")
+        // The window draws now, not at the end of everything below; the first
+        // page follows on the next pass of the run loop.
+        controller.window?.displayIfNeeded()
+        CATransaction.flush()
+        DispatchQueue.main.async {
+            controller.releaseFirstPage()
+            Metrics.reportLaunchIfRequested(stage: "first-page-requested")
+        }
 
         let suspender = TabSuspender(session: session)
         self.suspender = suspender

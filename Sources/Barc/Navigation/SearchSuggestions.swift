@@ -17,10 +17,14 @@ enum SearchPrediction:Equatable,Sendable {
 actor SearchSuggestions {
     static let shared = SearchSuggestions()
     static let maximumBytes = 64 * 1024
-    private let session:URLSession
+    /// Made with the first query: the first `URLSession` of a process loads
+    /// much of CFNetwork, which launch has no use for.
+    private lazy var session:URLSession = givenSession ?? Self.makeSession()
+    private let givenSession:URLSession?
 
-    init(session:URLSession? = nil) {
-        if let session { self.session = session;return }
+    init(session:URLSession? = nil) { givenSession = session }
+
+    private static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -31,7 +35,7 @@ actor SearchSuggestions {
         configuration.timeoutIntervalForRequest = 1.2
         configuration.timeoutIntervalForResource = 2
         configuration.waitsForConnectivity = false
-        self.session = URLSession(configuration:configuration)
+        return URLSession(configuration:configuration)
     }
 
     /// Endpoint definitions follow the public engine definitions at

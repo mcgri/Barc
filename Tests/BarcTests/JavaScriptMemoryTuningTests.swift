@@ -43,8 +43,8 @@ struct JavaScriptMemoryTuningTests {
         #expect(JavaScriptMemoryTuning.options(physicalMemory: 24 * gb, disableFTLJIT: true).first?.value == "\(1 * gb)")
     }
 
-    @Test("Tuned configurations share a single unwarmed process pool")
-    func sharesUnwarmedPool() {
+    @Test("Tuned configurations share a single process pool")
+    func sharesPool() {
         let a = WKWebViewConfiguration()
         let b = WKWebViewConfiguration()
         JavaScriptMemoryTuning.installProcessPool(in: a, enabled: true)
@@ -80,9 +80,44 @@ struct JavaScriptMemoryTuningTests {
         JavaScriptMemoryTuning.apply(directory: directory, to: ordinary)
         #expect(ordinary.value(forKey: "_javaScriptConfigurationDirectory") == nil)
 
-        let unwarmed = try #require(JavaScriptMemoryTuning.makeUnwarmedPool())
-        JavaScriptMemoryTuning.apply(directory: directory, to: unwarmed)
-        #expect(unwarmed.value(forKey: "_javaScriptConfigurationDirectory") != nil)
+        // Barc's own WebKit takes the options on the pool instead, and its pool
+        // prewarms, so there the directory is refused everywhere.
+        let made = try #require(JavaScriptMemoryTuning.makePool())
+        JavaScriptMemoryTuning.apply(directory: directory, to: made)
+        #expect((made.value(forKey: "_javaScriptConfigurationDirectory") != nil) == !JavaScriptMemoryTuning.poolsTakeOptions)
+    }
+
+    @Test("Pool options are the file's options on one line")
+    func poolOptionsFormat() {
+        #expect(JavaScriptMemoryTuning.poolOptions([("a", "1"), ("b", "two")]) == "a=1 b=two")
+        #expect(JavaScriptMemoryTuning.poolOptions([]) == "")
+    }
+
+    /// Prewarming a pool whose options arrive by file crashed pages (see
+    /// `secondCrossSiteHop`), so asking for it must not be enough.
+    @Test("A pool prewarms only where WebKit carries the options itself")
+    func prewarmsOnlyWhenSafe() throws {
+        func prewarms(_ pool: WKProcessPool) throws -> Bool? {
+            let settings = try #require(pool.value(forKey: "_configuration") as? NSObject)
+            return settings.value(forKey: "prewarmsProcessesAutomatically") as? Bool
+        }
+        #expect(try prewarms(#require(JavaScriptMemoryTuning.makePool(prewarms: true))) == JavaScriptMemoryTuning.poolsTakeOptions)
+        #expect(try prewarms(#require(JavaScriptMemoryTuning.makePool(prewarms: false))) == false)
+    }
+
+    @Test("Closed tabs' processes are not kept in WebKit's process cache")
+    func poolKeepsNoProcessCache() throws {
+        let pool = try #require(JavaScriptMemoryTuning.makePool())
+        let settings = try #require(pool.value(forKey: "_configuration") as? NSObject)
+        #expect(settings.value(forKey: "usesWebProcessCache") as? Bool == false)
+    }
+
+    @Test("Warming starts nothing where a spare process would be unsafe, or with the setting off")
+    func warmingIsGuarded() throws {
+        JavaScriptMemoryTuning.warm(enabled: false)
+        JavaScriptMemoryTuning.warm(enabled: true)
+        let pool = try #require(JavaScriptMemoryTuning.sharedPool())
+        #expect(pool.value(forKey: "_hasPrewarmedWebProcess") as? Bool == JavaScriptMemoryTuning.poolsTakeOptions)
     }
 
     @Test("The setting off leaves a configuration on WebKit's own pool")

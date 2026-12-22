@@ -15,12 +15,15 @@ import WebKit
 /// Measured on a page holding 200 MB of live objects while churning garbage:
 /// 554-838 MB with WebKit's defaults, 253 MB tuned, in the same run time.
 ///
-/// WebKit reads `JSC.config` from a process pool's JavaScript configuration
-/// directory as each content process starts, so the choice reaches every page
-/// opened afterwards without relaunching Barc. The `__XPC_JSC_` environment
-/// route works only when set before Barc itself launches, and every
-/// `WKWebViewConfiguration` has its own pool, so the directory is set on each
-/// configuration rather than once.
+/// Barc's own WebKit takes the options on the process pool and hands them to
+/// every content process as it is created, so its pool can keep one spare
+/// process ready. A page that takes the spare skips about 125 ms of process
+/// launch, for about 10 MB. WebKit drops the spare under memory pressure.
+///
+/// Apple's WebKit reads `JSC.config` from the pool's JavaScript configuration
+/// directory instead. The `__XPC_JSC_` environment route works only when set
+/// before Barc itself launches, and every `WKWebViewConfiguration` has its own
+/// pool, so the directory is set on each configuration rather than once.
 ///
 /// A pool carrying the directory must never prewarm. WebKit hands a content
 /// process its `JSC.config` along with its data store, and a prewarmed process
@@ -61,19 +64,23 @@ enum JavaScriptMemoryTuning {
         return opts
     }
 
-    private static let selector = Selector(("_setJavaScriptConfigurationDirectory:"))
+    private static let directorySelector = Selector(("_setJavaScriptConfigurationDirectory:"))
+    private static let optionsSelector = Selector(("_setJavaScriptOptions:"))
+    private static let warmSelector = Selector(("_warmInitialProcess"))
     private static let allocate = Selector(("alloc"))
-    private static let poolConfiguration = Selector(("_configuration"))
     private static let poolInitialiser = Selector(("_initWithConfiguration:"))
     private static let prewarmingKey = "prewarmsProcessesAutomatically"
-    private static let processCacheKey = "processCacheEnabled"
-    private static let usesSingleProcessKey = "usesSingleWebProcess"
+    private static let processCacheKey = "usesWebProcessCache"
 
-    /// The pools made here, the only ones allowed to carry the directory.
-    private static let unwarmedPools = NSHashTable<WKProcessPool>.weakObjects()
-    /// Single shared unwarmed pool reused across tabs so WebKit can share
-    /// WebContent processes and avoids spinning up per-tab WebProcessCaches.
-    private static var sharedUnwarmedPool: WKProcessPool?
+    /// The pools made here, the only ones allowed to carry options.
+    private static let tunedPools = NSHashTable<WKProcessPool>.weakObjects()
+    /// Single pool reused across tabs, so WebKit can share content processes
+    /// and one spare serves them all.
+    private static var sharedTunedPool: WKProcessPool?
+
+    /// True when this WebKit takes the options on the pool, which is what
+    /// makes a spare process safe.
+    static let poolsTakeOptions = WKProcessPool.instancesRespond(to: optionsSelector)
 
     /// Nil outside a bundled app: under `swift test` `AppPaths` falls back to
     /// the real Barc's folder, and a test must never write into a real profile.
@@ -107,9 +114,19 @@ enum JavaScriptMemoryTuning {
         }
     }
 
+    /// The same options as WebKit's pool takes them: `name=value`, separated by
+    /// spaces.
+    static func poolOptions(_ options: Options) -> String {
+        options.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+    }
+
     /// Points a configuration's process pool at the tuned options, or clears
     /// them. Content processes started for this configuration read them.
     static func apply(to configuration: WKWebViewConfiguration, enabled: Bool = Settings.shared.compactsJavaScriptMemory) {
+        if poolsTakeOptions {
+            apply(options: enabled ? options() : [], to: configuration.processPool)
+            return
+        }
         if preparedFor != enabled {
             preparedDirectory = prepare(enabled: enabled)
             preparedFor = enabled
@@ -117,16 +134,24 @@ enum JavaScriptMemoryTuning {
         apply(directory: preparedDirectory, to: configuration.processPool)
     }
 
+    /// Sets the options on a pool made here. WebKit ignores a value the pool
+    /// already has, and replaces the spare process when it changes.
+    static func apply(options: Options, to pool: WKProcessPool) {
+        guard poolsTakeOptions, tunedPools.contains(pool) else { return }
+        pool.perform(optionsSelector, with: poolOptions(options) as NSString)
+    }
+
     /// Refuses a directory for any pool that can prewarm. Such a page keeps
     /// WebKit's defaults, which is always safe.
     static func apply(directory: URL?, to pool: WKProcessPool) {
-        guard pool.responds(to: selector), directory == nil || unwarmedPools.contains(pool) else { return }
-        pool.perform(selector, with: directory)
+        guard pool.responds(to: directorySelector),
+              directory == nil || (tunedPools.contains(pool) && !poolsTakeOptions) else { return }
+        pool.perform(directorySelector, with: directory)
     }
 
-    /// Gives a configuration Barc is building a shared pool that can carry the
-    /// directory. Reusing one unwarmed pool across configurations lets WebKit
-    /// coalesce processes instead of leaking one WebProcessCache per tab.
+    /// Gives a configuration Barc is building the shared pool that carries the
+    /// options. Reusing one pool across configurations lets WebKit coalesce
+    /// processes instead of leaking one WebProcessCache per tab.
     /// Only for new configurations: one WebKit passes for `window.open` has to
     /// keep its opener's pool, and WebKit throws if the two differ.
     static func installProcessPool(in configuration: WKWebViewConfiguration,
@@ -135,24 +160,32 @@ enum JavaScriptMemoryTuning {
         configuration.processPool = pool
     }
 
-    /// Returns the shared unwarmed pool, creating it once.
+    /// Returns the shared pool, creating it once.
     static func sharedPool() -> WKProcessPool? {
-        if let existing = sharedUnwarmedPool { return existing }
-        let pool = makeUnwarmedPool()
-        sharedUnwarmedPool = pool
+        if let existing = sharedTunedPool { return existing }
+        let pool = makePool()
+        sharedTunedPool = pool
         return pool
     }
 
-    /// A pool like WebKit's default in every way but prewarming and zombie
-    /// process caching, or nil where this WebKit cannot make one. The setting
-    /// has to be made explicitly: left unset, WebKit turns prewarming on by
-    /// itself after a process swap.
-    static func makeUnwarmedPool() -> WKProcessPool? {
-        let template = WKProcessPool()
-        guard template.responds(to: poolConfiguration), template.responds(to: poolInitialiser),
-              let settings = template.perform(poolConfiguration)?.takeUnretainedValue() as? NSObject,
+    /// Starts the spare content process and the GPU process, so they boot while
+    /// the window is being built. Called first thing at launch; every page after
+    /// that starts the next spare itself.
+    static func warm(enabled: Bool = Settings.shared.compactsJavaScriptMemory) {
+        guard enabled, poolsTakeOptions, let pool = sharedPool() else { return }
+        apply(options: options(), to: pool)
+        if pool.responds(to: warmSelector) { pool.perform(warmSelector) }
+    }
+
+    /// A pool like WebKit's default in every way but process caching and
+    /// prewarming, or nil where this WebKit cannot make one. Prewarming has to
+    /// be set explicitly: left unset, WebKit turns it on by itself after a
+    /// process swap.
+    static func makePool(prewarms: Bool = poolsTakeOptions) -> WKProcessPool? {
+        guard WKProcessPool.instancesRespond(to: poolInitialiser),
+              let settings = (NSClassFromString("_WKProcessPoolConfiguration") as? NSObject.Type)?.init(),
               settings.responds(to: Selector((prewarmingKey))) else { return nil }
-        settings.setValue(false, forKey: prewarmingKey)
+        settings.setValue(prewarms && poolsTakeOptions, forKey: prewarmingKey)
         // Stop WebKit from keeping closed/unloaded WebContent processes cached
         // in RAM for 30 minutes after a tab sleeps.
         if settings.responds(to: Selector((processCacheKey))) {
@@ -162,7 +195,7 @@ enum JavaScriptMemoryTuning {
         guard let allocated = (WKProcessPool.self as AnyObject).perform(allocate)?.takeUnretainedValue(),
               let pool = allocated.perform(poolInitialiser, with: settings)?.takeRetainedValue() as? WKProcessPool
         else { return nil }
-        unwarmedPools.add(pool)
+        tunedPools.add(pool)
         return pool
     }
 }

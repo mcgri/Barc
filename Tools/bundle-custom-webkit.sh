@@ -21,11 +21,22 @@ if [ ! -f "$WEBKIT_BUILD/WebKit.framework/Versions/A/WebKit" ]; then
   exit 1
 fi
 
-echo "Building fresh base Barc bundle into $APP_BUNDLE..."
 unset SDKROOT
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-  make -C "$ROOT_DIR" bundle APP_BUNDLE="$APP_BUNDLE" \
-    WEBKIT_LINK_FLAGS='-Xlinker -dyld_env -Xlinker DYLD_FRAMEWORK_PATH=@executable_path/../Frameworks -Xlinker -dyld_env -Xlinker DYLD_LIBRARY_PATH=@executable_path/../Frameworks'
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+scratch="$HOME/AgentWork/scratch/barc-bundle"
+mkdir -p "$scratch"
+TMP_SRC="$(mktemp -d "$scratch/xpc.XXXXXX")"
+trap 'rm -rf "$TMP_SRC"' EXIT
+
+# Linked weakly: Barc still launches, only slower, if this file is ever missing.
+SWIFT_CACHE_DYLIB="$TMP_SRC/libbarc_swift_cache.dylib"
+xcrun --sdk macosx clang -O2 -arch arm64 -mmacosx-version-min=14.0 -dynamiclib \
+  -install_name "@executable_path/../Frameworks/libbarc_swift_cache.dylib" \
+  "$ROOT_DIR/Tools/launch-support/swift-conformance-cache.c" -o "$SWIFT_CACHE_DYLIB"
+
+echo "Building fresh base Barc bundle into $APP_BUNDLE..."
+make -C "$ROOT_DIR" bundle APP_BUNDLE="$APP_BUNDLE" \
+    WEBKIT_LINK_FLAGS="-Xlinker -weak_library -Xlinker $SWIFT_CACHE_DYLIB "'-Xlinker -dyld_env -Xlinker DYLD_FRAMEWORK_PATH=@executable_path/../Frameworks -Xlinker -dyld_env -Xlinker DYLD_LIBRARY_PATH=@executable_path/../Frameworks'
 
 FRAMEWORKS="$APP_BUNDLE/Contents/Frameworks"
 mkdir -p "$FRAMEWORKS"
@@ -33,6 +44,7 @@ mkdir -p "$FRAMEWORKS"
 echo "Copying RustCore (libbarc_core.dylib)..."
 cp -f "$RUST_DYLIB" "$FRAMEWORKS/libbarc_core.dylib"
 install_name_tool -id "@rpath/libbarc_core.dylib" "$FRAMEWORKS/libbarc_core.dylib"
+cp -f "$SWIFT_CACHE_DYLIB" "$FRAMEWORKS/"
 
 CUSTOM_FRAMEWORKS=(
   JavaScriptCore
@@ -79,11 +91,6 @@ done
 # dyld load commands are local to each process. Link the same WKXPCServiceMain
 # stub as WebKit's AuxiliaryProcessMain.cpp with paths relative to each XPC.
 # Otherwise the services load the system WebKit into a custom WebKit session.
-scratch="$HOME/AgentWork/scratch/barc-bundle"
-mkdir -p "$scratch"
-TMP_SRC="$(mktemp -d "$scratch/xpc.XXXXXX")"
-trap 'rm -rf "$TMP_SRC"' EXIT
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 xpc_frameworks='@executable_path/../../../../../../..'
 xcrun clang -O2 -arch arm64 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
   -F"$FRAMEWORKS" -framework WebKit \
@@ -93,9 +100,22 @@ extern int WKXPCServiceMain(int, const char **);
 int main(int argc, const char **argv) { return WKXPCServiceMain(argc, argv); }
 EOF
 
+# Local symbols are 130 MB of the bundle and only serve crash reports, which the
+# build in $WEBKIT_BUILD can still decode: stripping keeps each image's UUID.
+if [ "${KEEP_SYMBOLS:-0}" != 1 ]; then
+  echo "Stripping local symbols..."
+  for name in JavaScriptCore WebCore WebGPU WebKit WebKitLegacy; do
+    xcrun strip -x "$FRAMEWORKS/$name.framework/Versions/A/$name" 2>/dev/null
+  done
+  for dylib in "$FRAMEWORKS"/libANGLE-shared.dylib "$FRAMEWORKS"/libwebrtc.dylib; do
+    [ -f "$dylib" ] && xcrun strip -x "$dylib" 2>/dev/null
+  done
+fi
+
 # Sign strictly inside-out, preserving XPC service entitlements (such as allow-jit on WebContent)
 echo "Signing nested dylibs, XPC services, frameworks, executables, and app bundle..."
 codesign --force --sign - "$FRAMEWORKS/libbarc_core.dylib"
+codesign --force --sign - "$FRAMEWORKS/libbarc_swift_cache.dylib"
 for dylib in "$FRAMEWORKS"/libANGLE-shared.dylib "$FRAMEWORKS"/libwebrtc.dylib; do
   [ -f "$dylib" ] && codesign --force --sign - "$dylib"
 done

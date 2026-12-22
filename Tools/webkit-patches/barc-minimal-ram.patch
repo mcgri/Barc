@@ -120,6 +120,19 @@ index d1831c6a69..943f096be6 100644
      , conservativeThresholdFraction(s_conservativeThresholdFraction)
      , strictThresholdFraction(s_strictThresholdFraction)
      , killThresholdFraction(s_killThresholdFraction)
+diff --git a/Source/WebCore/PAL/pal/cf/AudioToolboxSoftLink.cpp b/Source/WebCore/PAL/pal/cf/AudioToolboxSoftLink.cpp
+index e17a235356..2be615e56b 100644
+--- a/Source/WebCore/PAL/pal/cf/AudioToolboxSoftLink.cpp
++++ b/Source/WebCore/PAL/pal/cf/AudioToolboxSoftLink.cpp
+@@ -71,7 +71,7 @@ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, ExtAudioFileSetProperty, OSStat
+ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, ExtAudioFileWrapAudioFileID, OSStatus, (AudioFileID inFileID, Boolean inForWriting, ExtAudioFileRef *outExtAudioFile), (inFileID, inForWriting, outExtAudioFile))
+ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, ExtAudioFileOpenURL, OSStatus, (CFURLRef inURL, ExtAudioFileRef* outExtAudioFile), (inURL, outExtAudioFile))
+ 
+-SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, AudioComponentFindNext, AudioComponent, (AudioComponent inComponent, const AudioComponentDescription* inDesc), (inComponent, inDesc))
++SOFT_LINK_FUNCTION_FOR_SOURCE_WITH_EXPORT(PAL, AudioToolbox, AudioComponentFindNext, AudioComponent, (AudioComponent inComponent, const AudioComponentDescription* inDesc), (inComponent, inDesc), PAL_EXPORT)
+ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, AudioComponentInstanceNew, OSStatus, (AudioComponent inComponent, AudioComponentInstance* outInstance), (inComponent, outInstance))
+ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, AudioUnitGetProperty, OSStatus, (AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement, void* outData, UInt32* ioDataSize), (inUnit, inID, inScope, inElement, outData, ioDataSize))
+ SOFT_LINK_FUNCTION_FOR_SOURCE(PAL, AudioToolbox, AudioUnitInitialize, OSStatus, (AudioUnit inUnit), (inUnit))
 diff --git a/Source/WebCore/loader/cache/MemoryCache.cpp b/Source/WebCore/loader/cache/MemoryCache.cpp
 index dd570abcc0..d27a15e37f 100644
 --- a/Source/WebCore/loader/cache/MemoryCache.cpp
@@ -152,6 +165,38 @@ index 591b398a6c..b63cdb6f84 100644
  
      Ref source = m_source.get();
      if (source->decodedSize() < LargeAnimationCutoff)
+diff --git a/Source/WebCore/page/cocoa/QuirkTableCocoa.mm b/Source/WebCore/page/cocoa/QuirkTableCocoa.mm
+index d68cf7c3cb..830a72520e 100644
+--- a/Source/WebCore/page/cocoa/QuirkTableCocoa.mm
++++ b/Source/WebCore/page/cocoa/QuirkTableCocoa.mm
+@@ -27,6 +27,7 @@
+ #import "QuirkTable.h"
+ 
+ #import <Foundation/Foundation.h>
++#import <dlfcn.h>
+ #import <wtf/NeverDestroyed.h>
+ #import <wtf/RetainPtr.h>
+ #import <wtf/cocoa/SpanCocoa.h>
+@@ -38,7 +39,18 @@ String loadQuirkTableJSON()
+     static NeverDestroyed<String> json;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        RetainPtr url = [[NSBundle bundleWithIdentifier:@"com.apple.WebCore"] URLForResource:@"QuirkTable" withExtension:@"json"];
++        // Barc tuning: +bundleWithIdentifier: visits every loaded framework to find WebCore,
++        // which this file is part of.
++        RetainPtr<NSURL> url;
++        Dl_info info;
++        if (dladdr(reinterpret_cast<const void*>(&loadQuirkTableJSON), &info) && info.dli_fname) {
++            RetainPtr directory = [[NSURL fileURLWithFileSystemRepresentation:info.dli_fname isDirectory:NO relativeToURL:nil] URLByDeletingLastPathComponent];
++            url = [directory URLByAppendingPathComponent:@"Resources/QuirkTable.json"];
++            if (![url checkResourceIsReachableAndReturnError:nil])
++                url = nil;
++        }
++        if (!url)
++            url = [[NSBundle bundleWithIdentifier:@"com.apple.WebCore"] URLForResource:@"QuirkTable" withExtension:@"json"];
+         if (!url)
+             return;
+ 
 diff --git a/Source/WebCore/platform/graphics/FontCache.cpp b/Source/WebCore/platform/graphics/FontCache.cpp
 index c688292676..5be6b5aa20 100644
 --- a/Source/WebCore/platform/graphics/FontCache.cpp
@@ -336,6 +381,23 @@ index 1737c5db8d..e867b71ef0 100644
  };
  
  inline IOSurfacePbuffer::IOSurfacePbuffer(std::unique_ptr<IOSurface>&& surface, void* pbuffer)
+diff --git a/Source/WebCore/platform/mac/PlatformScreenMac.mm b/Source/WebCore/platform/mac/PlatformScreenMac.mm
+index 83fc1d14f7..4424d699fb 100644
+--- a/Source/WebCore/platform/mac/PlatformScreenMac.mm
++++ b/Source/WebCore/platform/mac/PlatformScreenMac.mm
+@@ -194,8 +194,12 @@ static ScreenProperties collectScreenPropertiesExceptForHDRState()
+         screenData.screenHasInvertedColors = screenHasInvertedColors;
+         screenData.screenIsMonochrome = CGDisplayUsesForceToGray();
+         screenData.displayMask = CGDisplayIDToOpenGLDisplayMask(displayID);
++#if !CPU(ARM64)
++        // Barc tuning: Apple silicon has one GPU, so WebGL needs no ID to pick it. Asking loads
++        // the whole OpenGL stack into the UI process while the first page is starting.
+         if (screenData.displayMask)
+             screenData.gpuID = gpuIDForDisplayMask(screenData.displayMask);
++#endif
+ 
+         screenData.screenSize = FloatSize { CGDisplayScreenSize(displayID) };
+         screenData.scaleFactor = screen.backingScaleFactor;
 diff --git a/Source/WebCore/rendering/RenderGrid.cpp b/Source/WebCore/rendering/RenderGrid.cpp
 index 4a067e752a..3dd7beb4be 100644
 --- a/Source/WebCore/rendering/RenderGrid.cpp
@@ -368,7 +430,7 @@ index caf87cfe65..5ba12e5358 100644
      friend class GridTrackSizingAlgorithm;
      friend class GridTrackSizingAlgorithmStrategy;
 diff --git a/Source/WebKit/GPUProcess/GPUProcess.cpp b/Source/WebKit/GPUProcess/GPUProcess.cpp
-index 68b11466b1..b21dd489ba 100644
+index 68b11466b1..ffbe43fe59 100644
 --- a/Source/WebKit/GPUProcess/GPUProcess.cpp
 +++ b/Source/WebKit/GPUProcess/GPUProcess.cpp
 @@ -56,7 +56,11 @@
@@ -383,7 +445,7 @@ index 68b11466b1..b21dd489ba 100644
  #include <wtf/LogInitialization.h>
  #include <wtf/MemoryPressureHandler.h>
  #include <wtf/OptionSet.h>
-@@ -246,8 +250,10 @@ void GPUProcess::lowMemoryHandler(Critical critical, Synchronous synchronous)
+@@ -246,11 +250,45 @@ void GPUProcess::lowMemoryHandler(Critical critical, Synchronous synchronous)
      WebCore::releaseGraphicsMemory(critical, synchronous);
  
  #if PLATFORM(COCOA)
@@ -396,7 +458,42 @@ index 68b11466b1..b21dd489ba 100644
  #endif
  }
  
-@@ -262,6 +268,9 @@ void GPUProcess::initializeGPUProcess(GPUProcessCreationParameters&& parameters,
++#if PLATFORM(COCOA)
++/* Barc minimal-RAM tuning: the accelerated CoreGraphics renderer takes over 100 MB of pooled
++ * textures with the first layer painted, whatever its size, and keeps them for the life of the
++ * process. They come back in milliseconds, so return them once painting has stopped.
++ * These are CoreAnimation's own pools: unlike RemoteResourceCache, no WebContent process refers
++ * to anything in them. */
++static constexpr auto rasterCacheIdleDelay = 2_s;
++
++void GPUProcess::didStartPaintingLayers()
++{
++    m_lastPaintTime.store(MonotonicTime::now().secondsSinceEpoch().seconds(), std::memory_order_relaxed);
++    if (m_isRasterCacheReleaseScheduled.exchange(true))
++        return;
++    RunLoop::mainSingleton().dispatchAfter(rasterCacheIdleDelay, [protectedThis = Ref { *this }] {
++        protectedThis->releaseRasterCachesIfIdle();
++    });
++}
++
++void GPUProcess::releaseRasterCachesIfIdle()
++{
++    auto idleTime = MonotonicTime::now().secondsSinceEpoch() - Seconds { m_lastPaintTime.load(std::memory_order_relaxed) };
++    if (idleTime < rasterCacheIdleDelay) {
++        RunLoop::mainSingleton().dispatchAfter(rasterCacheIdleDelay - idleTime, [protectedThis = Ref { *this }] {
++            protectedThis->releaseRasterCachesIfIdle();
++        });
++        return;
++    }
++    m_isRasterCacheReleaseScheduled = false;
++    WebCore::IOSurface::releaseCGIOSurfaceContextResources();
++}
++#endif
++
+ void GPUProcess::initializeGPUProcess(GPUProcessCreationParameters&& parameters, CompletionHandler<void()>&& completionHandler)
+ {
+     CompletionHandlerCallingScope callCompletionHandler(WTF::move(completionHandler));
+@@ -262,6 +300,9 @@ void GPUProcess::initializeGPUProcess(GPUProcessCreationParameters&& parameters,
      WebCore::initializeCommonAtomStrings();
  
      auto& memoryPressureHandler = MemoryPressureHandler::singleton();
@@ -406,6 +503,42 @@ index 68b11466b1..b21dd489ba 100644
      memoryPressureHandler.setLowMemoryHandler([weakThis = WeakPtr { *this }] (Critical critical, Synchronous synchronous) {
          if (RefPtr process = weakThis.get())
              process->lowMemoryHandler(critical, synchronous);
+diff --git a/Source/WebKit/GPUProcess/GPUProcess.h b/Source/WebKit/GPUProcess/GPUProcess.h
+index 6fc74ac7f3..1ba2ca67b8 100644
+--- a/Source/WebKit/GPUProcess/GPUProcess.h
++++ b/Source/WebKit/GPUProcess/GPUProcess.h
+@@ -124,6 +124,10 @@ public:
+ 
+     GPUConnectionToWebProcess* webProcessConnection(WebCore::ProcessIdentifier) const;
+ 
++#if PLATFORM(COCOA)
++    void didStartPaintingLayers(); // Any thread.
++#endif
++
+     NODELETE const String& mediaCacheDirectory(PAL::SessionID) const LIFETIME_BOUND;
+ #if ENABLE(LEGACY_ENCRYPTED_MEDIA) || ENABLE(ENCRYPTED_MEDIA)
+     NODELETE const String& mediaKeysStorageDirectory(PAL::SessionID) const LIFETIME_BOUND;
+@@ -239,6 +243,9 @@ private:
+     GPUProcess();
+ 
+     void lowMemoryHandler(Critical, Synchronous);
++#if PLATFORM(COCOA)
++    void releaseRasterCachesIfIdle();
++#endif
+ 
+     // AuxiliaryProcess
+     void initializeProcess(const AuxiliaryProcessInitializationParameters&) override;
+@@ -386,6 +393,10 @@ private:
+ #endif
+     };
+     HashMap<PAL::SessionID, GPUSession> m_sessions;
++#if PLATFORM(COCOA)
++    std::atomic<double> m_lastPaintTime { 0 };
++    std::atomic<bool> m_isRasterCacheReleaseScheduled { false };
++#endif
+     WebCore::Timer m_idleExitTimer;
+     const std::unique_ptr<WebCore::NowPlayingManager> m_nowPlayingManager;
+     struct NowPlayingOwner {
 diff --git a/Source/WebKit/GPUProcess/RemoteSharedResourceCache.cpp b/Source/WebKit/GPUProcess/RemoteSharedResourceCache.cpp
 index 8b25a72afc..6e1f436927 100644
 --- a/Source/WebKit/GPUProcess/RemoteSharedResourceCache.cpp
@@ -420,6 +553,42 @@ index 8b25a72afc..6e1f436927 100644
  
  // Per Web Content process limit of image buffers for canvas. Prevents IPC-related resource exhaustion affecting other Web Content processes.
  constexpr size_t imageBufferForCanvasLimit = 50000;
+diff --git a/Source/WebKit/GPUProcess/cocoa/GPUProcessCocoa.mm b/Source/WebKit/GPUProcess/cocoa/GPUProcessCocoa.mm
+index fa74fc185b..a9c95da058 100644
+--- a/Source/WebKit/GPUProcess/cocoa/GPUProcessCocoa.mm
++++ b/Source/WebKit/GPUProcess/cocoa/GPUProcessCocoa.mm
+@@ -42,6 +42,7 @@
+ #import <wtf/Borrow.h>
+ #import <wtf/RetainPtr.h>
+ #import <wtf/cocoa/SpanCocoa.h>
++#import <wtf/darwin/DispatchExtras.h>
+ 
+ #include <pal/spi/cocoa/LaunchServicesSPI.h>
+ #include <wtf/OSObjectPtr.h>
+@@ -62,6 +63,7 @@
+ #endif
+ 
+ #import "TCCSoftLink.h"
++#import <pal/cf/AudioToolboxSoftLink.h>
+ #import <pal/cocoa/AVFoundationSoftLink.h>
+ 
+ namespace WebKit {
+@@ -167,6 +169,15 @@ void GPUProcess::platformInitializeGPUProcess(GPUProcessCreationParameters& para
+ #endif
+ 
+     increaseFileDescriptorLimit();
++
++#if ENABLE(OPUS) || ENABLE(VORBIS)
++    // The first page to connect asks which audio decoders exist, and its first paint waits for the answer. The first question
++    // loads the system's list of audio components, about 40 ms, so ask it now, away from the main thread.
++    dispatch_async(globalDispatchQueueSingleton(QOS_CLASS_USER_INITIATED, 0), ^{
++        AudioComponentDescription description { kAudioDecoderComponentType, kAudioFormatOpus, 'appl', kAudioComponentFlag_SandboxSafe, 0 };
++        PAL::AudioComponentFindNext(nullptr, &description);
++    });
++#endif
+ }
+ 
+ #if USE(EXTENSIONKIT)
 diff --git a/Source/WebKit/GPUProcess/graphics/RemoteImageBufferSet.cpp b/Source/WebKit/GPUProcess/graphics/RemoteImageBufferSet.cpp
 index 6fc60811a4..bd6c2f6751 100644
 --- a/Source/WebKit/GPUProcess/graphics/RemoteImageBufferSet.cpp
@@ -441,6 +610,71 @@ index 6fc60811a4..bd6c2f6751 100644
  
      return allSucceeded;
  }
+diff --git a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.cpp b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.cpp
+index be72436f1f..bc10794d56 100644
+--- a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.cpp
++++ b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.cpp
+@@ -672,6 +672,8 @@ void RemoteRenderingBackend::flush(IPC::Semaphore&& semaphore)
+ void RemoteRenderingBackend::prepareImageBufferSetsForDisplay(Vector<ImageBufferSetPrepareBufferForDisplayInputData> swapBuffersInput)
+ {
+     assertIsCurrent(workQueue());
++    if (!swapBuffersInput.isEmpty())
++        GPUProcess::singleton().didStartPaintingLayers();
+ 
+     for (unsigned i = 0; i < swapBuffersInput.size(); ++i) {
+         RefPtr<RemoteImageBufferSet> remoteImageBufferSet = m_remoteImageBufferSets.get(swapBuffersInput[i].remoteBufferSet);
+@@ -687,6 +689,8 @@ void RemoteRenderingBackend::prepareImageBufferSetsForDisplay(Vector<ImageBuffer
+ void RemoteRenderingBackend::prepareImageBufferSetsForDisplaySync(Vector<ImageBufferSetPrepareBufferForDisplayInputData> swapBuffersInput, CompletionHandler<void(Vector<SwapBuffersDisplayRequirement>&&)>&& completionHandler)
+ {
+     assertIsCurrent(workQueue());
++    if (!swapBuffersInput.isEmpty())
++        GPUProcess::singleton().didStartPaintingLayers();
+ 
+     Vector<SwapBuffersDisplayRequirement> outputData;
+     outputData.resizeToFit(swapBuffersInput.size());
+diff --git a/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.cpp b/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.cpp
+index 984c67c7fb..283ba230ab 100644
+--- a/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.cpp
++++ b/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.cpp
+@@ -60,18 +60,24 @@ RemoteAudioSessionProxyManager::RemoteAudioSessionProxyManager(GPUProcess& gpuPr
+     : m_gpuProcess(gpuProcess)
+ {
+     AudioSession::addInterruptionObserver(*this);
+-    AudioSession::singleton().addConfigurationChangeObserver(*this);
+ }
+ 
+ RemoteAudioSessionProxyManager::~RemoteAudioSessionProxyManager()
+ {
+     AudioSession::removeInterruptionObserver(*this);
+-    AudioSession::singleton().removeConfigurationChangeObserver(*this);
++    if (m_isObservingConfigurationChanges)
++        AudioSession::singleton().removeConfigurationChangeObserver(*this);
+ }
+ 
+ void RemoteAudioSessionProxyManager::addProxy(RemoteAudioSessionProxy& proxy, std::optional<audit_token_t> auditToken)
+ {
+     ASSERT(!m_proxies.contains(proxy));
++    if (!m_isObservingConfigurationChanges) {
++        // Observing opens this process's connection to the audio server: about 100 ms on the main thread. The observer only
++        // ever forwards to proxies, so it waits for the first one instead of holding up the first paint of a silent page.
++        m_isObservingConfigurationChanges = true;
++        AudioSession::singleton().addConfigurationChangeObserver(*this);
++    }
+     m_proxies.add(proxy);
+     updateCategory();
+ 
+diff --git a/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.h b/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.h
+index 9b38468c40..e8d05ba1ef 100644
+--- a/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.h
++++ b/Source/WebKit/GPUProcess/media/RemoteAudioSessionProxyManager.h
+@@ -108,6 +108,7 @@ private:
+ 
+     WeakRef<GPUProcess> m_gpuProcess;
+     WeakHashSet<RemoteAudioSessionProxy> m_proxies;
++    bool m_isObservingConfigurationChanges { false };
+ #if PLATFORM(IOS_FAMILY) || ENABLE(ROUTING_ARBITRATION)
+     bool m_capturePreviewActive { false };
+     Vector<CompletionHandler<void()>> m_capturePreviewActivationHandlers;
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 index 929d4b12b0..760240425d 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
@@ -812,6 +1046,31 @@ index 84b8ac8db9..525004139b 100644
  
          break;
      }
+diff --git a/Source/WebKit/Shared/Cocoa/DefaultWebBrowserChecks.mm b/Source/WebKit/Shared/Cocoa/DefaultWebBrowserChecks.mm
+index 3d756fbab8..282614736a 100644
+--- a/Source/WebKit/Shared/Cocoa/DefaultWebBrowserChecks.mm
++++ b/Source/WebKit/Shared/Cocoa/DefaultWebBrowserChecks.mm
+@@ -278,11 +278,15 @@ bool isFullWebBrowserOrRunningTest(const String& bundleIdentifier)
+     static bool fullWebBrowser = WTF::processHasEntitlement("com.apple.developer.web-browser"_s);
+ #elif PLATFORM(MAC)
+     static bool fullWebBrowser = [] {
+-        RetainPtr<NSURL> currentURL = [[NSBundle mainBundle] bundleURL];
+-        RetainPtr<NSArray<NSURL *>> httpURLs = [[NSWorkspace sharedWorkspace] URLsForApplicationsToOpenURL:[NSURL URLWithString:@"http:"]];
+-        bool canOpenHTTP = [httpURLs containsObject:currentURL.get()];
+-        RetainPtr<NSArray<NSURL *>> httpsURLs = [[NSWorkspace sharedWorkspace] URLsForApplicationsToOpenURL:[NSURL URLWithString:@"https:"]];
+-        bool canOpenHTTPS = [httpsURLs containsObject:currentURL.get()];
++        // Barc tuning: read the app's own declaration. The LaunchServices query answers the same
++        // question with two blocking round trips on the main thread before the first page.
++        bool canOpenHTTP = false;
++        bool canOpenHTTPS = false;
++        for (id type in dynamic_objc_cast<NSArray>([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"])) {
++            RetainPtr schemes = dynamic_objc_cast<NSArray>([dynamic_objc_cast<NSDictionary>(type) objectForKey:@"CFBundleURLSchemes"]);
++            canOpenHTTP |= [schemes containsObject:@"http"];
++            canOpenHTTPS |= [schemes containsObject:@"https"];
++        }
+         return canOpenHTTPS && canOpenHTTP;
+     }();
+ #else
 diff --git a/Source/WebKit/Shared/RemoteLayerTree/RemoteLayerBackingStoreCollection.h b/Source/WebKit/Shared/RemoteLayerTree/RemoteLayerBackingStoreCollection.h
 index 6bb33dff5d..3890a586bc 100644
 --- a/Source/WebKit/Shared/RemoteLayerTree/RemoteLayerBackingStoreCollection.h
@@ -826,6 +1085,81 @@ index 6bb33dff5d..3890a586bc 100644
      static constexpr auto volatileSecondaryBackingStoreAgeThreshold = 200_ms;
  
      WeakRef<RemoteLayerTreeContext> m_layerTreeContext;
+diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.h b/Source/WebKit/Shared/WebProcessCreationParameters.h
+index b551109f57..339a6ecf2c 100644
+--- a/Source/WebKit/Shared/WebProcessCreationParameters.h
++++ b/Source/WebKit/Shared/WebProcessCreationParameters.h
+@@ -147,6 +147,11 @@ struct WebProcessCreationParameters {
+     // See WebProcess::initializeWebProcess.
+     JSCOptionsForWebProcess jscOptions;
+ 
++    // Barc tuning: extra JSC::Options ("name=value name=value") chosen by the client for every
++    // process of the pool. Sent at creation, not with the data store, so that prewarmed
++    // processes get them before their VM exists.
++    String javaScriptOptions;
++
+ #if ENABLE(SERVICE_CONTROLS)
+     bool hasImageServices { false };
+     bool hasSelectionServices { false };
+diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
+index dd7d9318c6..7b2131353b 100644
+--- a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
++++ b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
+@@ -82,6 +82,7 @@ using WebCore::SystemSettings::State = WebCore::SystemSettingsState;
+     bool shouldThrowExceptionForGlobalConstantRedeclaration;
+     WebCore::CrossOriginMode crossOriginMode;
+     WebKit::JSCOptionsForWebProcess jscOptions;
++    String javaScriptOptions;
+ 
+ #if ENABLE(SERVICE_CONTROLS)
+     bool hasImageServices;
+diff --git a/Source/WebKit/UIProcess/API/Cocoa/WKProcessPool.mm b/Source/WebKit/UIProcess/API/Cocoa/WKProcessPool.mm
+index 18890f6d19..cb6200ef8d 100644
+--- a/Source/WebKit/UIProcess/API/Cocoa/WKProcessPool.mm
++++ b/Source/WebKit/UIProcess/API/Cocoa/WKProcessPool.mm
+@@ -347,7 +347,12 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
+ 
+ - (void)_warmInitialProcess
+ {
+-    protect(*_processPool)->prewarmProcess();
++    Ref processPool = *_processPool;
++    processPool->prewarmProcess();
++#if ENABLE(GPU_PROCESS)
++    // Barc tuning: the first page also waits for the GPU process, so start both together.
++    protect(processPool->ensureGPUProcess());
++#endif
+ }
+ 
+ - (void)_automationCapabilitiesDidChange
+@@ -373,6 +378,16 @@ ALLOW_DEPRECATED_IMPLEMENTATIONS_END
+     protect(*_processPool)->setJavaScriptConfigurationDirectory(directory.path);
+ }
+ 
++- (NSString *)_javaScriptOptions
++{
++    return _processPool->javaScriptOptions().createNSString().autorelease();
++}
++
++- (void)_setJavaScriptOptions:(NSString *)options
++{
++    protect(*_processPool)->setJavaScriptOptions(options);
++}
++
+ - (void)_addSupportedPlugin:(NSString *) domain named:(NSString *) name withMimeTypes: (NSSet<NSString *> *) nsMimeTypes withExtensions: (NSSet<NSString *> *) nsExtensions
+ {
+     HashSet<String> mimeTypes;
+diff --git a/Source/WebKit/UIProcess/API/Cocoa/WKProcessPoolPrivate.h b/Source/WebKit/UIProcess/API/Cocoa/WKProcessPoolPrivate.h
+index ed39aab1d1..22ad9f7caa 100644
+--- a/Source/WebKit/UIProcess/API/Cocoa/WKProcessPoolPrivate.h
++++ b/Source/WebKit/UIProcess/API/Cocoa/WKProcessPoolPrivate.h
+@@ -124,6 +124,7 @@ WK_CLASS_AVAILABLE(macos(14.5), ios(17.5), visionos(1.2))
+ - (void)_setAutomationSession:(_WKAutomationSession *)automationSession WK_API_AVAILABLE(macos(10.12), ios(10.0));
+ 
+ @property (nonatomic, copy, setter=_setJavaScriptConfigurationDirectory:) NSURL *_javaScriptConfigurationDirectory WK_API_AVAILABLE(macos(10.15.4), ios(13.4));
++@property (nonatomic, copy, setter=_setJavaScriptOptions:) NSString *_javaScriptOptions WK_API_AVAILABLE(macos(WK_MAC_TBA), ios(WK_IOS_TBA));
+ 
+ - (void)_addSupportedPlugin:(NSString *) domain named:(NSString *) name withMimeTypes: (NSSet<NSString *> *) mimeTypes withExtensions: (NSSet<NSString *> *) extensions WK_API_AVAILABLE(macos(10.14), ios(12.0));
+ - (void)_clearSupportedPlugins WK_API_AVAILABLE(macos(10.14), ios(12.0));
 diff --git a/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm b/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm
 index efe024a916..ff6a9726c2 100644
 --- a/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm
@@ -898,8 +1232,78 @@ index a5a3432e46..41fc932f77 100644
  static Seconds cachedProcessSuspensionDelay { 30_s };
  
  void WebProcessCache::setCachedProcessSuspensionDelayForTesting(Seconds delay)
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
+index 81c53d3a62..96cbea98fe 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.cpp
++++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
+@@ -1096,6 +1096,7 @@ void WebProcessPool::initializeNewWebProcess(WebProcessProxy& process, WebsiteDa
+     parameters.shouldThrowExceptionForGlobalConstantRedeclaration = m_configuration->shouldThrowExceptionForGlobalConstantRedeclaration();
+     parameters.crossOriginMode = process.crossOriginMode();
+     parameters.jscOptions = jscOptions;
++    parameters.javaScriptOptions = m_javaScriptOptions;
+ 
+     // FIXME(rdar://188839922): this should be enabled for all configs, not just when Site Isolation is enabled.
+     if (hasAnyProcessPoolUsedSiteIsolation())
+@@ -1205,6 +1206,19 @@ void WebProcessPool::prewarmProcess(WebsiteDataStore* websiteDataStore)
+     createNewWebProcess(websiteDataStore, lockdownMode, enhancedSecurity, WebProcessProxy::EnableWebAssemblyDebugger::No, WebProcessProxy::IsPrewarmed::Yes);
+ }
+ 
++void WebProcessPool::setJavaScriptOptions(String&& options)
++{
++    if (m_javaScriptOptions == options)
++        return;
++    m_javaScriptOptions = WTF::move(options);
++
++    // JSC::Options freeze with the first VM, so spare processes still carry the old ones.
++    for (WeakPtr process : copyToVector(m_prewarmedProcesses)) {
++        if (RefPtr prewarmedProcess = process.get())
++            prewarmedProcess->shutDown();
++    }
++}
++
+ void WebProcessPool::enableProcessTermination()
+ {
+     WEBPROCESSPOOL_RELEASE_LOG(Process, "enableProcessTermination:");
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.h b/Source/WebKit/UIProcess/WebProcessPool.h
+index bdafa73743..93c7ebec39 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.h
++++ b/Source/WebKit/UIProcess/WebProcessPool.h
+@@ -546,6 +546,9 @@ public:
+     void setJavaScriptConfigurationDirectory(String&& directory) { m_javaScriptConfigurationDirectory = directory; }
+     const String& javaScriptConfigurationDirectory() const LIFETIME_BOUND { return m_javaScriptConfigurationDirectory; }
+ 
++    void setJavaScriptOptions(String&&);
++    const String& javaScriptOptions() const LIFETIME_BOUND { return m_javaScriptOptions; }
++
+     void setOverrideLanguages(Vector<String>&&);
+ 
+     WebProcessDataStoreParameters webProcessDataStoreParameters(WebProcessProxy&, WebsiteDataStore&);
+@@ -936,6 +939,7 @@ private:
+     bool m_memoryCacheDisabled { false };
+     bool m_javaScriptConfigurationFileEnabled { false };
+     String m_javaScriptConfigurationDirectory;
++    String m_javaScriptOptions;
+     bool m_alwaysRunsAtBackgroundPriority;
+     bool m_shouldTakeUIBackgroundAssertion;
+     bool m_shouldMakeNextWebProcessLaunchFailForTesting { false };
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+index d99349ea41..4a241b4f86 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+@@ -2107,6 +2107,11 @@ void WebProcessProxy::didFinishLaunching(ProcessLauncher* launcher, IPC::Connect
+ #if PLATFORM(COCOA)
+     if (RefPtr websiteDataStore = m_websiteDataStore)
+         protect(websiteDataStore->networkProcess())->sendXPCEndpointToProcess(*this);
++    else if (RefPtr networkProcess = NetworkProcessProxy::defaultNetworkProcess().get()) {
++        // A prewarmed process has no data store yet. Without the Launch Services database it builds one of its own on a
++        // utility thread, and the first page to use the process waits for that thread: long, when the CPU is busy.
++        networkProcess->sendXPCEndpointToProcess(*this);
++    }
+ #endif
+ 
+     protect(processPool())->processDidFinishLaunching(*this);
 diff --git a/Source/WebKit/WebProcess/WebProcess.cpp b/Source/WebKit/WebProcess/WebProcess.cpp
-index 59b0d3c56f..b3cb635cb1 100644
+index 59b0d3c56f..8529edaeb0 100644
 --- a/Source/WebKit/WebProcess/WebProcess.cpp
 +++ b/Source/WebKit/WebProcess/WebProcess.cpp
 @@ -303,12 +303,11 @@
@@ -918,7 +1322,18 @@ index 59b0d3c56f..b3cb635cb1 100644
  #endif
  
  namespace WebKit {
-@@ -2114,10 +2113,17 @@ void WebProcess::nonVisibleProcessEarlyMemoryCleanupTimerFired()
+@@ -746,6 +745,10 @@ void WebProcess::initializeWebProcess(WebProcessCreationParameters&& parameters,
+         FOR_EACH_JSC_OPTION_SHARED_PREFERENCE(WEBKIT_APPLY_JSC_OPTION_FROM_SHARED_PREFERENCE)
+ #undef WEBKIT_APPLY_JSC_OPTION_FROM_SHARED_PREFERENCE
+         JSC::Options::notifyOptionsChanged();
++        if (!parameters.javaScriptOptions.isEmpty()) {
++            JSC::Config::enableRestrictedOptions();
++            JSC::Options::setOptions(parameters.javaScriptOptions.utf8().legacyCStringPointer());
++        }
+     }
+ 
+     commonVM().setGlobalConstRedeclarationShouldThrow(parameters.shouldThrowExceptionForGlobalConstantRedeclaration);
+@@ -2114,10 +2117,17 @@ void WebProcess::nonVisibleProcessEarlyMemoryCleanupTimerFired()
  
      destroyDecodedDataForAllImages();
  
@@ -936,7 +1351,7 @@ index 59b0d3c56f..b3cb635cb1 100644
      releaseSystemMallocMemory();
  #endif
  }
-@@ -2155,9 +2161,16 @@ void WebProcess::nonVisibleProcessMemoryCleanupTimerFired()
+@@ -2155,9 +2165,16 @@ void WebProcess::nonVisibleProcessMemoryCleanupTimerFired()
      if (m_processType == ProcessType::CachedWebContent || areAllPagesSuspended())
          return;
  

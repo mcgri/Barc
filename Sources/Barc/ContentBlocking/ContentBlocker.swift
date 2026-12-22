@@ -64,6 +64,7 @@ final class ContentBlocker {
     private let settings: Settings
     private let store: FilterListStore
     private let ruleStore: WKContentRuleListStore
+    private let networkProcessAdblockActive: Bool
     private var compiled: [String: WKContentRuleList] = [:]
     private var customCompiled: [UUID: WKContentRuleList] = [:]
     private var customIdentifiers: [UUID: String] = [:]
@@ -84,10 +85,12 @@ final class ContentBlocker {
     private var customCompiledCosmetics: [UUID: Bool] = [:]
 
     init(settings: Settings = .shared, store: FilterListStore = .shared,
-         ruleStore: WKContentRuleListStore = .default()) {
+         ruleStore: WKContentRuleListStore = .default(),
+         networkProcessAdblockActive: Bool = RustCoreBridge.isNetworkProcessAdblockActive) {
         self.settings = settings
         self.store = store
         self.ruleStore = ruleStore
+        self.networkProcessAdblockActive = networkProcessAdblockActive
     }
 
     /// The lists the preferences say to apply.
@@ -120,23 +123,14 @@ final class ContentBlocker {
 
     /// Loads, fetching and compiling whatever is active and not yet ready.
     /// When custom-compiled WebKit's Rust NetworkProcess adblocker is active,
-    /// built-in network filter lists are handled once in NetworkProcess with
-    /// 0 bytes mapped per WebContent process, and stale on-disk DFAs are pruned.
+    /// built-in network rules are handled once in NetworkProcess while WebKit
+    /// compiles only lightweight cosmetic (`css-display-none`) rules for
+    /// built-in lists plus any user-added custom filter lists.
     func start() {
         syncRustAdblockControlFiles()
-        if RustCoreBridge.isNetworkProcessAdblockActive {
-            // Keep filter list text files fresh on disk for NetworkProcess's
-            // adblock-rust engine, without compiling 63 MB of WebKit DFAs.
-            Task { [weak self] in
-                guard let self else { return }
-                for list in self.activeLists {
-                    await self.store.refreshIfStale(list, refreshingStale: self.settings.autoUpdatesFilterLists)
-                }
-            }
-            pruneOrphanedCompiledLists(keeping: [])
-        } else {
-            for list in activeLists { ensureCompiled(list) }
-            compileCustomLists()
+        for list in activeLists { ensureCompiled(list) }
+        compileCustomLists()
+        if compiling.isEmpty && customCompiling.isEmpty {
             pruneOrphanedCompiledLists()
         }
         compileUserRules()
@@ -150,7 +144,8 @@ final class ContentBlocker {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let dir = AppPaths.supportDirectory.appending(path: "filter-lists", directoryHint: .isDirectory)
         let exemptHosts = SiteSettings.shared.contentBlockerExemptHosts()
-        let activeFiles = activeLists.map { "\($0.id).txt" }
+        var activeFiles = activeLists.map { "\($0.id).txt" }
+        activeFiles.append(contentsOf: settings.customFilterLists.filter(\.isEnabled).map { "custom-\($0.id.uuidString).txt" })
         DispatchQueue.global(qos: .utility).async {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let exemptText = exemptHosts.joined(separator: "\n") + (exemptHosts.isEmpty ? "" : "\n")
@@ -163,10 +158,11 @@ final class ContentBlocker {
     /// Removes historical `barc.filter.*` compiled rule lists left behind across
     /// relaunches (which otherwise grow to hundreds of megabytes on disk).
     private func pruneOrphanedCompiledLists(keeping extra: Set<String>? = nil) {
+        guard compiling.isEmpty, customCompiling.isEmpty else { return }
         ruleStore.getAvailableContentRuleListIdentifiers { [weak self] available in
             guard let available else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.compiling.isEmpty, self.customCompiling.isEmpty else { return }
                 var keep = extra ?? Set(self.identifiers.values)
                 keep.formUnion(self.customIdentifiers.values)
                 if let userID = self.userRulesIdentifier { keep.insert(userID) }
@@ -217,10 +213,8 @@ final class ContentBlocker {
     /// The preferences changed: bring the set of applied lists in line.
     func preferencesChanged() {
         syncRustAdblockControlFiles()
-        if !RustCoreBridge.isNetworkProcessAdblockActive {
-            for list in activeLists { ensureCompiled(list) }
-            compileCustomLists()
-        }
+        for list in activeLists { ensureCompiled(list) }
+        compileCustomLists()
         compileUserRules()
         applyToAll()
         notifyChange()
@@ -304,21 +298,35 @@ final class ContentBlocker {
 
     private func compile(_ list: FilterList, text cached: FilterListStore.Cached) async {
         let hide = settings.hideGenericPageElements
+        let cosmeticOnly = networkProcessAdblockActive
         defer {
             compiling.remove(list.id)
-            if hide != settings.hideGenericPageElements { ensureCompiled(list) }
+            if hide != settings.hideGenericPageElements {
+                ensureCompiled(list)
+            } else if compiling.isEmpty && customCompiling.isEmpty {
+                pruneOrphanedCompiledLists()
+            }
         }
-        // The identifier carries the text's fingerprint and the converter's
+        // The identifier carries the text's fingerprint, mode, and converter
         // version, so a fresh download or a changed converter compiles anew
         // and an unchanged one is found in WebKit's cache without converting.
-        let identifier = "barc.filter.\(list.id).v\(AdblockRuleConverter.version).\(Self.fingerprint(cached.text))" + (hide ? "" : ".specific-v1")
+        let modeSuffix: String
+        if cosmeticOnly {
+            modeSuffix = hide ? ".cosmetic-v1" : ".cosmetic-specific-v1"
+        } else {
+            modeSuffix = hide ? "" : ".specific-v1"
+        }
+        let identifier = "barc.filter.\(list.id).v\(AdblockRuleConverter.version).\(Self.fingerprint(cached.text))" + modeSuffix
         if let existing = await lookUp(identifier) {
             var rules = await store.ruleCount(for: list, identifier: identifier)
             if rules == nil {
                 // Compiled by an earlier build that kept no count. Counting is
                 // a conversion without the compile, once, in the background.
                 let text = cached.text
-                let counted = await Task.detached(priority: .utility) { AdblockRuleConverter().convert(text).filteringGenericCosmetics(hide: hide).rules.count }.value
+                let counted = await Task.detached(priority: .utility) {
+                    let filtered = AdblockRuleConverter().convert(text).filteringGenericCosmetics(hide: hide)
+                    return (cosmeticOnly ? filtered.cosmeticOnly() : filtered).rules.count
+                }.value
                 await store.recordRuleCount(counted, for: list, identifier: identifier)
                 rules = counted
             }
@@ -328,7 +336,10 @@ final class ContentBlocker {
             return
         }
         let text = cached.text
-        let output = await Task.detached(priority: .utility) { AdblockRuleConverter().convert(text).filteringGenericCosmetics(hide: hide) }.value
+        let output = await Task.detached(priority: .utility) {
+            let filtered = AdblockRuleConverter().convert(text).filteringGenericCosmetics(hide: hide)
+            return cosmeticOnly ? filtered.cosmeticOnly() : filtered
+        }.value
         if output.rules.isEmpty {
             guard hide == settings.hideGenericPageElements else { return }
             compiled[list.id] = nil
@@ -531,7 +542,11 @@ final class ContentBlocker {
         let hide = settings.hideGenericPageElements
         defer {
             customCompiling.remove(list.id)
-            if hide != settings.hideGenericPageElements { ensureCompiledCustom(list) }
+            if hide != settings.hideGenericPageElements {
+                ensureCompiledCustom(list)
+            } else if compiling.isEmpty && customCompiling.isEmpty {
+                pruneOrphanedCompiledLists()
+            }
         }
         let identifier = "barc.custom.\(list.id.uuidString).v\(AdblockRuleConverter.version).\(Self.fingerprint(cached.text))" + (hide ? "" : ".specific-v1")
         if let existing = await lookUp(identifier) {

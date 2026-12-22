@@ -84,8 +84,14 @@ final class WebContentViewController: NSViewController {
         showActiveTab()
     }
 
-    init(session: BrowserSession) {
+    /// True while the window has yet to appear for the first time. Making the
+    /// first web view and starting its load is a third of the work between
+    /// launch and a window, and none of it is visible before the window is.
+    private var holdsFirstPage: Bool
+
+    init(session: BrowserSession, holdsFirstPage: Bool = false) {
         self.session = session
+        self.holdsFirstPage = holdsFirstPage
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -294,6 +300,13 @@ final class WebContentViewController: NSViewController {
         contentContainer.bookmarksBar.show(bookmarks, style: space.look.bookmarksBarStyle, isPrivate: space.isPrivate)
     }
 
+    /// The window is on screen: load what it is waiting to show.
+    func releaseFirstPage() {
+        guard holdsFirstPage else { return }
+        holdsFirstPage = false
+        showActiveTab()
+    }
+
     /// Building the web view here is what makes tab creation lazy: a tab that is
     /// never shown never allocates one.
     private func showActiveTab() {
@@ -302,6 +315,11 @@ final class WebContentViewController: NSViewController {
         // the visible tab's web view, on every exit path (single, split, none).
         defer { session.updateMediaSuspension() }
         updateTopBar()
+
+        // The start page is native and draws with the window; pages wait.
+        if holdsFirstPage, session.activeSplit != nil || session.activeTab.map({ !$0.isLoaded && !$0.showsStartPage }) == true {
+            return
+        }
 
         if let preview = splitPreview {
             container.show(nil, failure: nil, url: nil, onRetry: nil)

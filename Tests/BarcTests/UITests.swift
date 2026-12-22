@@ -1317,14 +1317,19 @@ struct SidebarArchiveTests {
         let sidebar = SidebarViewController(session: session)
         sidebar.loadViewIfNeeded()
 
-        let list = archive(in: sidebar)
+        /// How many pages opening the archive shows. It is filled as it opens.
+        func shown() -> Int? {
+            sidebar.setArchiveVisible(true)
+            defer { sidebar.setArchiveVisible(false) }
+            return archive(in: sidebar)?.count
+        }
         let button = archiveButton(in: sidebar)
         #expect(button?.badgeCount == 0, "an empty archive counts nothing")
 
         let keep = session.activeTab!
         session.archive([session.newTab(url: URL(string: "https://first.example/a")!)])
         session.selectTab(keep)
-        #expect(list?.count == 1)
+        #expect(shown() == 1)
         #expect(button?.badgeCount == 1)
 
         // A second Space with an archive of its own. The sidebar is showing
@@ -1333,12 +1338,12 @@ struct SidebarArchiveTests {
         session.selectSpace(other)
         session.archive([session.newTab(url: URL(string: "https://other.example/a")!)])
         session.archive([session.newTab(url: URL(string: "https://other.example/b")!)])
-        #expect(list?.count == 2, "the sidebar is showing another Space's archive")
+        #expect(shown() == 2, "the sidebar is showing another Space's archive")
         #expect(button?.badgeCount == 2)
 
         // ...and back, without either of them having grown by the other's.
         session.selectSpace(first)
-        #expect(list?.count == 1)
+        #expect(shown() == 1)
         #expect(button?.badgeCount == 1)
     }
 
@@ -1371,14 +1376,14 @@ struct SidebarArchiveTests {
         sidebar.loadViewIfNeeded()
 
         let list = tabList(in: sidebar)
-        let archiveList = archive(in: sidebar)
         // The space's own list is what the sidebar shows until it is asked for
-        // the archive.
+        // the archive, which is not even built before then.
         #expect(!sidebar.isShowingArchive)
-        #expect(archiveList?.isHidden == true)
+        #expect(archive(in: sidebar) == nil)
         #expect(list?.isHiddenOrHasHiddenAncestor == false)
 
         sidebar.toggleArchive()
+        let archiveList = archive(in: sidebar)
         #expect(sidebar.isShowingArchive)
         #expect(archiveList?.isHidden == false)
         #expect(list?.isHiddenOrHasHiddenAncestor == true)
