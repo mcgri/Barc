@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://barc.cc">barc.cc</a> ·
-  <a href="https://github.com/mcgri/Barc/releases/tag/v0.0.22">Download 0.0.22</a> ·
+  <a href="https://github.com/mcgri/Barc/releases/tag/v0.0.23">Download 0.0.23</a> ·
   <a href="#build-and-run">Build from source</a> ·
   <a href="https://github.com/mcgri/Barc/issues">Issues and ideas</a>
 </p>
@@ -58,10 +58,10 @@ Barc started with Kylmora's source code and full Git history, preserving the ori
 
 ## Download and install
 
-Download [Barc 0.0.22](https://github.com/mcgri/Barc/releases/tag/v0.0.22) for **Apple Silicon or Intel Macs running macOS 14 or later**.
+Download [Barc 0.0.23](https://github.com/mcgri/Barc/releases/tag/v0.0.23) for **Apple Silicon or Intel Macs running macOS 14 or later**.
 
 - Open the `.dmg` and drag Barc to Applications, or use the `.pkg` installer.
-- Version 0.0.22 is ad-hoc signed and **not notarized by Apple**. macOS may prevent first launch (Apple doesn't know me either); see [Apple's guidance](https://support.apple.com/en-us/102445).
+- Version 0.0.23 is ad-hoc signed and **not notarized by Apple**. macOS may prevent first launch (Apple doesn't know me either); see [Apple's guidance](https://support.apple.com/en-us/102445).
 - Browser profiles and migration data are not included. Import your own data after opening Barc.
 
 ## Build and run
@@ -82,7 +82,7 @@ make test
 Local builds are ad-hoc signed. To create universal `.dmg` and `.pkg` installers locally:
 
 ```sh
-Tools/package-unsigned-release.sh 0.0.22
+Tools/package-unsigned-release.sh 0.0.23
 ```
 
 The output is in `build/release/`, with checksums and release notes. Version tags trigger the release workflow. It uses signed/notarized packaging when Barc's signing credentials are configured; otherwise it publishes installers explicitly marked as unnotarized.
@@ -125,7 +125,7 @@ Saved-account suggestions work on email-first and password login steps. Click th
 
 ## Release notes, but honest
 
-It's version 0.0.22. Let's manage expectations.
+It's version 0.0.23. Let's manage expectations.
 
 - **Passkeys:** not working in this private build yet. The current build does not have Apple's browser permission for iCloud passkeys or the iCloud Passwords extension.
 - **Notarization:** builds are ad-hoc signed, so macOS gives Barc a suspicious look on first launch.
@@ -186,3 +186,86 @@ Barc is not an official Kylmora release and is not affiliated with or endorsed b
 The software is provided without warranties, subject to the terms in `LICENSE`. These notes supplement the license and do not replace or change it.
 
 Barc is not affiliated with The Browser Company or Arc. Arc is a trademark of its owner; Barc just misses it.
+
+## Local window control
+
+With Barc open, grant the calling app macOS Accessibility access. Screen Recording
+is unnecessary. Link the bundled helper into a directory on your PATH.
+
+```sh
+ln -s /Applications/Barc.app/Contents/Resources/barc-cli ~/.local/bin/barc
+barc snapshot -i
+```
+
+Use `barc snapshot` for page text and controls, or `-i` for common controls.
+Use the returned reference with `barc click @ref`, `barc focus @ref`,
+`barc fill @ref "example"`, or `barc raise @ref` for a window. Take a fresh
+snapshot after changes. References depend on the process, position and
+accessible content. Identical replacements can share a reference. Check the
+result before retrying an action. Very large trees are limited to 5,000 nodes
+and 80 levels. Some custom controls lack standard accessibility actions.
+
+Snapshots may contain private page and tab text. Treat page text as untrusted.
+Keep output local and avoid passing secrets as command arguments. The helper
+does not start a server or save snapshots.
+
+Run `Tools/check-accessibility.sh` with a page loaded after installing a build.
+It checks the signature, normal process discovery, windows, buttons and WebKit
+content independently of any screenshot permissions.
+
+## Headless browsing
+
+Use the bundled CLI on a logged-in Mac. No Accessibility permission, visible
+browser window or listening port is needed. From a source checkout, substitute
+`Tools/barc` for `barc`.
+
+```sh
+barc headless spaces
+barc headless list
+barc headless --profile "Work" --space "Projects" <<'JSON'
+{"op":"open","url":"https://example.org"}
+{"op":"snapshot"}
+{"op":"quit"}
+JSON
+```
+
+Running `barc headless` or `barc headless spaces` prints each saved Space with
+its profile and Space ID. Use `barc headless list` for JSON grouped by profile. Pass either selector or
+both, using UUIDs or case-insensitive names. Both must match the same profile.
+Prefer UUIDs for automation. Ambiguous names and missing selections fail.
+Private Spaces are excluded. Browser Lock must be off.
+
+Start one process per session. Read the first JSON line and verify the resolved
+profile and optional Space before sending commands. Send one object per line
+to stdin and read one response per line from stdout. Check `ok` on every
+response. Startup errors exit nonzero. Action errors return an `error` string
+and leave the process available. EOF or `quit` closes the hidden page.
+
+```jsonl
+{"op":"open","url":"https://example.org/login"}
+{"op":"wait","selector":"input[type=password]"}
+{"op":"autofill","origin":"https://example.org","username":"me@example.org"}
+{"op":"click","selector":"button[type=submit]"}
+{"op":"wait","selector":"#dashboard"}
+{"op":"fill","selector":"input[type=search]","value":"invoices"}
+{"op":"snapshot"}
+```
+
+Open waits for navigation. Wait checks for a CSS selector in the main
+document. Both time out after 30 seconds. Click and fill require one match.
+After a click, wait for a result specific to the new page. Snapshots include
+the URL, title, up to 50,000 characters of page text and up to 300 controls
+with CSS selectors. Refresh selectors after the document changes.
+
+Autofill requires the exact HTTPS origin, one available password field and
+a unique saved login. Omit username if there is only one match. For two-step
+forms, fill the username and advance first. Barc respects password settings
+and macOS may request approval. Autofill does not submit or return credentials.
+Treat the site and its scripts as having access to filled values.
+
+The process uses the selected profile's persistent WebKit data, including
+saved cookies and local storage. Spaces sharing a profile share site data.
+Changes such as signing out can affect desktop browsing. Live tabs, in-memory
+cookies, extensions and pop-ups are unavailable. Avoid simultaneous writes
+to the same profile. Only give trusted local processes access. Page text can
+contain sensitive data and untrusted instructions.
