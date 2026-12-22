@@ -80,6 +80,8 @@ final class BrowserSession {
         }
     }
     private let sessionStore: SessionStore
+    private let archiveStore: ArchiveStore
+    private var archiveDirty = false
     private let settings: Settings
     let searchSuggestions:SearchSuggestions?
     private var tabSubscriptions: [Tab.ID: AnyCancellable] = [:]
@@ -100,6 +102,7 @@ final class BrowserSession {
         self.mainDatabase = database
         self.searchSuggestions = searchSuggestions
         self.sessionStore = sessionStore
+        self.archiveStore = ArchiveStore(fileURL: ArchiveStore.siblingURL(forSessionFile: sessionStore.fileURL))
         self.settings = settings
         self.routing = routing
         let liveStore:LiveFolderStore = sessionStore.fileURL.standardizedFileURL == AppPaths.sessionFile.standardizedFileURL
@@ -113,15 +116,49 @@ final class BrowserSession {
             self.spaces = spaces
             let index = min(max(restored.activeSpaceIndex, 0), spaces.count - 1)
             self.activeSpaceID = spaces[index].id
-            // The archive is filed by space, and a snapshot names spaces by
-            // position -- `spaces(from:)` maps one to one, so zipping is the
-            // pairing, and a space that somehow did not come back takes its
-            // archive with it rather than orphaning the records onto another.
-            self.archivedTabs = zip(spaces, restored.spaces).flatMap { space, stored in
-                (stored.archivedTabs ?? []).map {
-                    ArchivedTab(stored: $0, spaceID: space.id)
+            // Restore out-of-line LZ4 archive plus any legacy inline `archivedTabs`
+            // from `session.json`, seamlessly migrating old sessions on the next save.
+            struct ArchiveDedupKey: Hashable {
+                let spaceID: UUID
+                let url: String
+                let archivedAt: TimeInterval
+                let importedSourceID: String?
+            }
+            var loadedArchive: [ArchivedTab] = []
+            var seenArchiveKeys: Set<ArchiveDedupKey> = []
+            if let sidecar = autoreleasepool(invoking: { archiveStore.load() }) {
+                let validSpaceIDs = Set(spaces.map(\.id))
+                for space in spaces where validSpaceIDs.contains(space.id) && !space.isPrivate {
+                    for stored in sidecar[space.id] ?? [] {
+                        let key = ArchiveDedupKey(
+                            spaceID: space.id,
+                            url: stored.tab.url.absoluteString,
+                            archivedAt: stored.archivedAt.timeIntervalSinceReferenceDate,
+                            importedSourceID: stored.tab.importedSourceID
+                        )
+                        if seenArchiveKeys.insert(key).inserted {
+                            loadedArchive.append(ArchivedTab(stored: stored, spaceID: space.id))
+                        }
+                    }
                 }
             }
+            var hadInlineLegacy = false
+            for (space, stored) in zip(spaces, restored.spaces) {
+                for item in stored.archivedTabs ?? [] {
+                    hadInlineLegacy = true
+                    let key = ArchiveDedupKey(
+                        spaceID: space.id,
+                        url: item.tab.url.absoluteString,
+                        archivedAt: item.archivedAt.timeIntervalSinceReferenceDate,
+                        importedSourceID: item.tab.importedSourceID
+                    )
+                    if seenArchiveKeys.insert(key).inserted {
+                        loadedArchive.append(ArchivedTab(stored: item, spaceID: space.id))
+                    }
+                }
+            }
+            self.archivedTabs = loadedArchive
+            self.archiveDirty = hadInlineLegacy
             for space in spaces {
                 for tab in space.tabs { adopt(tab) }
                 // A private space is saved without its tabs, so it comes back
@@ -742,7 +779,7 @@ final class BrowserSession {
         let webView = WebEnvironment.shared.makeWebView(configuration: configuration)
         let tab = Tab(adopting: webView, identity: space.identity)
         tab.openerTabID = parent.id
-        insertNewTab(tab, into: space, select: space.id == activeSpaceID)
+        insertNewTab(tab, into: space, select: false)
         return tab
     }
 
@@ -1820,7 +1857,9 @@ final class BrowserSession {
     /// shown in, restored into, or cleared by another's. Reach it through
     /// `archivedTabs(in:)` rather than reading this array -- it is one store
     /// because it is one file, not because it is one list.
-    private(set) var archivedTabs: [ArchivedTab] = []
+    private(set) var archivedTabs: [ArchivedTab] = [] {
+        didSet { archiveDirty = true }
+    }
 
     /// Bounded, because an archive that grows without limit is a session file
     /// that grows without limit; the cap is generous enough that reaching it
@@ -2746,8 +2785,24 @@ final class BrowserSession {
     // MARK: - Suspension
 
     var allTabs: [Tab] {
+        var capacity = 0
+        for space in spaces { capacity += space.workspaceTabs.count }
+        for profile in profiles { capacity += profile.favoriteTabs.count }
+        var result: [Tab] = []
+        result.reserveCapacity(capacity)
         var seen: Set<UUID> = []
-        return (spaces.flatMap(\.workspaceTabs) + profiles.flatMap(\.favoriteTabs)).filter { seen.insert($0.id).inserted }
+        seen.reserveCapacity(capacity)
+        for space in spaces {
+            for tab in space.workspaceTabs where seen.insert(tab.id).inserted {
+                result.append(tab)
+            }
+        }
+        for profile in profiles {
+            for tab in profile.favoriteTabs where seen.insert(tab.id).inserted {
+                result.append(tab)
+            }
+        }
+        return result
     }
 
     /// The tabs actually rendered. With a split on screen that is every one of
@@ -3397,6 +3452,15 @@ final class BrowserSession {
 
     // MARK: - Persistence
 
+    private func archivedTabsBySpace() -> [UUID: [SessionSnapshot.Archived]] {
+        let nonPrivateIDs = Set(spaces.filter { !$0.isPrivate }.map(\.id))
+        var grouped: [UUID: [SessionSnapshot.Archived]] = [:]
+        for record in archivedTabs where nonPrivateIDs.contains(record.spaceID) {
+            grouped[record.spaceID, default: []].append(record.stored)
+        }
+        return grouped
+    }
+
     /// Writes the session after a short delay, collapsing bursts of changes.
     private func scheduleSave() {
         saveTask?.cancel()
@@ -3405,7 +3469,11 @@ final class BrowserSession {
             guard !Task.isCancelled else { return }
             guard let self else { return }
             self.saveTask = nil
-            self.sessionStore.enqueue(self.snapshot())
+            self.sessionStore.enqueue(self.snapshot(includeArchivedTabs: false))
+            if self.archiveDirty {
+                self.archiveDirty = false
+                self.archiveStore.enqueue(self.archivedTabsBySpace())
+            }
         }
     }
 
@@ -3413,16 +3481,20 @@ final class BrowserSession {
     func saveNow() {
         saveTask?.cancel()
         saveTask = nil
-        let snap = snapshot()
+        let snap = snapshot(includeArchivedTabs: false)
         try? sessionStore.save(snap)
+        if archiveDirty {
+            archiveDirty = false
+            try? archiveStore.save(archivedTabsBySpace())
+        }
         // Reclaim orphaned out-of-line `.barcstate` files no longer referenced
         // by any live tab, favorite, archived tab, or undo-close entry.
         var keep = Set<String>()
         for space in snap.spaces {
             for tab in space.tabs { if let k = tab.interactionStateKey { keep.insert(k) } }
-            for archived in space.archivedTabs ?? [] {
-                for t in archived.tabs { if let k = t.interactionStateKey { keep.insert(k) } }
-            }
+        }
+        for archived in archivedTabs {
+            for t in archived.snapshots { if let k = t.interactionStateKey { keep.insert(k) } }
         }
         for profile in snap.profiles ?? [] {
             for tab in profile.favoriteTabs ?? [] { if let k = tab.interactionStateKey { keep.insert(k) } }
@@ -3441,10 +3513,14 @@ final class BrowserSession {
     func commitArcImport() throws {
         saveTask?.cancel()
         saveTask = nil
-        try sessionStore.save(snapshot())
+        try sessionStore.save(snapshot(includeArchivedTabs: false))
+        if archiveDirty {
+            archiveDirty = false
+            try archiveStore.save(archivedTabsBySpace())
+        }
     }
 
-    func snapshot() -> SessionSnapshot {
+    func snapshot(includeArchivedTabs: Bool = true) -> SessionSnapshot {
         SessionSnapshot(
             spaces: spaces.map { space in
                 SessionSnapshot.Space(
@@ -3486,8 +3562,9 @@ final class BrowserSession {
                     archiveHours: space.archiveHours,
                     // Written in the order archived, so the list restores the
                     // way it was built; the reading order is applied on the way
-                    // out, in `archivedTabs(in:)`.
-                    archivedTabs: space.isPrivate ? nil : archivedTabs
+                    // out, in `archivedTabs(in:)`. Omitted from `session.json`
+                    // when persisted out-of-line in `ArchiveStore`.
+                    archivedTabs: (!includeArchivedTabs || space.isPrivate) ? nil : archivedTabs
                         .filter { $0.spaceID == space.id }
                         .map(\.stored),
                     downloadsDirectoryPath: space.downloadsDirectoryPath,

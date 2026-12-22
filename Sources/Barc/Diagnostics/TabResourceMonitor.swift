@@ -213,7 +213,11 @@ final class TabResourceMonitor: NSObject {
 
     /// Checks for runaway background tabs and raises a warning toast if a site is consuming excessive memory.
     func checkRunawayTabs(in session: BrowserSession) {
-        let usages = sampleAllTabs(in: session)
+        checkRunawayTabs(in: session, usages: sampleAllTabs(in: session))
+    }
+
+    /// Reuses an existing sample pass (e.g. from `TabSuspender`) to avoid redundant polling timers.
+    func checkRunawayTabs(in session: BrowserSession, usages: [TabResourceUsage]) {
         let activeTabId = session.activeTab?.id
 
         for usage in usages where usage.isMemoryHog && usage.tabId != activeTabId {

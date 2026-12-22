@@ -45,21 +45,21 @@ final class GlanceLinkMonitor: NSObject {
     /// `defaultClient` is the content world the page cannot reach: the script
     /// and its message handler are invisible to page JavaScript, so a page can
     /// neither suppress the recording nor forge one.
+    private static let cachedLinkUserScript = WKUserScript(
+        source: GlanceScripts.linkSource,
+        injectionTime: .atDocumentStart,
+        // Subframes carry links too, and their rectangles are already
+        // in the top viewport's space once mapped through `innerWidth`.
+        forMainFrameOnly: false,
+        in: .defaultClient
+    )
+
     func install(in configuration: WKWebViewConfiguration) {
         let controller = configuration.userContentController
         controller.removeScriptMessageHandler(forName: GlanceScripts.linkHandlerName,
                                               contentWorld: .defaultClient)
         controller.add(self, contentWorld: .defaultClient, name: GlanceScripts.linkHandlerName)
-        controller.addUserScript(
-            WKUserScript(
-                source: GlanceScripts.linkSource,
-                injectionTime: .atDocumentStart,
-                // Subframes carry links too, and their rectangles are already
-                // in the top viewport's space once mapped through `innerWidth`.
-                forMainFrameOnly: false,
-                in: .defaultClient
-            )
-        )
+        controller.addUserScript(Self.cachedLinkUserScript)
     }
 
     /// The link the pointer was last pressed on in this web view, if it is

@@ -82,7 +82,11 @@ final class SpaceDockView: NSView {
         ])
         setAccessibilityRole(.group)
         setAccessibilityLabel("Spaces")
-        motionObservation = DisplayOptionsObservation { [weak self] in self?.arrange(animated: false) }
+        motionObservation = DisplayOptionsObservation { [weak self] in
+            guard let self else { return }
+            self.syncPointerMonitoring()
+            self.arrange(animated: false)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Created in code only") }
@@ -94,12 +98,21 @@ final class SpaceDockView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
-        pointerMonitor = nil
-        guard window != nil else {
+        syncPointerMonitoring()
+        if window == nil {
             stopAnimation()
             pointerX = nil
             arrange(animated: false)
+        }
+    }
+
+    private func syncPointerMonitoring() {
+        if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
+        pointerMonitor = nil
+        // Magnification is disabled when motion is reduced; skip installing
+        // a window-wide mouseMoved event monitor to avoid continuous wakeups.
+        guard window != nil, !Style.Motion.isReduced else {
+            pointerX = nil
             return
         }
         // Buttons may track the mouse themselves. Observe the window's pointer
@@ -235,7 +248,9 @@ private final class SpaceDockDocumentView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.acceptsMouseMovedEvents = true
+        if !Style.Motion.isReduced {
+            window?.acceptsMouseMovedEvents = true
+        }
     }
 
     override func updateTrackingAreas() {

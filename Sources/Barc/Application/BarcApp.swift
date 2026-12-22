@@ -11,6 +11,14 @@ import AppKit
 enum BarcApp {
     static func main() {
         let app = NSApplication.shared
+        if CommandLine.arguments.dropFirst().first == "--headless" {
+            app.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                exit(await HeadlessSession.run(Array(CommandLine.arguments.dropFirst(2))))
+            }
+            app.run()
+            return
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.regular)

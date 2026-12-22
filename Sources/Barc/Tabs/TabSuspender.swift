@@ -182,7 +182,17 @@ final class TabSuspender {
                 }
             }
         }
-        sweepResources = Dictionary(TabResourceMonitor.shared.sampleAllTabs(in: session).map { ($0.tabId, $0) }, uniquingKeysWith: { first, _ in first })
+        let allTabs = session.allTabs
+        let hasLoadedTabs = allTabs.contains(where: \.isLoaded)
+        if hasLoadedTabs {
+            let sampled = TabResourceMonitor.shared.sampleAllTabs(in: session)
+            sweepResources = Dictionary(sampled.map { ($0.tabId, $0) }, uniquingKeysWith: { first, _ in first })
+            if trigger == .idle {
+                TabResourceMonitor.shared.checkRunawayTabs(in: session, usages: sampled)
+            }
+        } else {
+            sweepResources.removeAll(keepingCapacity: true)
+        }
         archiveIfDue(trigger)
         let candidates = candidateIDs(trigger)
         // A tab that was shown, or slept, starts afresh next time.
@@ -192,6 +202,7 @@ final class TabSuspender {
             (priority[$0.id] ?? Int.max) < (priority[$1.id] ?? Int.max)
         }
         var visited: Set<Tab.ID> = []
+        var remaining = candidates
         for tab in tabs {
             guard !Task.isCancelled else { return }
             guard visited.insert(tab.id).inserted else { continue }
@@ -200,7 +211,6 @@ final class TabSuspender {
             let members = session.allTabs.filter { group.contains($0.id) && $0.isLoaded }
             visited.formUnion(group)
             guard members.allSatisfy({ candidates.contains($0.id) }) else { continue }
-            let remaining = candidateIDs(trigger)
             guard members.allSatisfy({ remaining.contains($0.id) }) else { continue }
             if trigger == .idle, members.contains(where: { member in
                 guard let refusal = refusals[member.id] else { return false }
@@ -246,6 +256,7 @@ final class TabSuspender {
             let unloaded = session.suspend(members, allowVisible: allowVisible)
             for member in members { refusals[member.id] = nil }
             lastSweepUnloadedCount += unloaded
+            if unloaded > 0 { remaining = candidateIDs(trigger) }
             await Task.yield()
         }
         // Periodically checkpoint active visible tab state to disk (~45 s cadence)

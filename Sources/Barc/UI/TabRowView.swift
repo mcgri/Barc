@@ -217,8 +217,7 @@ final class TabRowView: NSTableCellView {
 
     private static func badgeIcon(_ symbol: String, label: String) -> NSImageView {
         let view = NSImageView()
-        view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-        view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        view.image = SymbolImageCache.image(named: symbol, accessibilityDescription: label, pointSize: 9, weight: .semibold)
         view.contentTintColor = Style.Colors.tertiaryText
         view.isHidden = true
         view.setAccessibilityElement(false)

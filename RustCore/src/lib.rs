@@ -1,68 +1,120 @@
 use adblock::lists::{FilterSet, ParseOptions, RuleTypes};
 use adblock::request::Request;
 use adblock::Engine;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
 use std::io::Write;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 struct ExemptHostCache {
     path: PathBuf,
-    last_checked: Instant,
-    last_mtime: Option<SystemTime>,
-    hosts: HashSet<String>,
+    last_checked_ms: AtomicU64,
+    has_hosts: AtomicBool,
+    state: RwLock<(Option<SystemTime>, HashSet<String>)>,
 }
 
 impl ExemptHostCache {
+    const REFRESH_INTERVAL_MS: u64 = 2_000;
+
     fn new(path: PathBuf) -> Self {
-        let mut cache = Self {
+        let cache = Self {
             path,
-            last_checked: Instant::now() - Duration::from_secs(10),
-            last_mtime: None,
-            hosts: HashSet::new(),
+            last_checked_ms: AtomicU64::new(0),
+            has_hosts: AtomicBool::new(false),
+            state: RwLock::new((None, HashSet::new())),
         };
-        cache.refresh_if_needed();
+        cache.refresh_now();
         cache
     }
 
-    fn refresh_if_needed(&mut self) {
-        if self.last_checked.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.last_checked = Instant::now();
+    fn refresh_now(&self) {
+        let now = monotonic_ms().max(1);
+        self.last_checked_ms.store(now, Ordering::Relaxed);
         let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if mtime == self.last_mtime {
-            return;
+        if let Ok(guard) = self.state.read() {
+            if guard.0 == mtime {
+                return;
+            }
         }
-        self.last_mtime = mtime;
-        self.hosts.clear();
+        let mut hosts = HashSet::new();
         if let Ok(text) = fs::read_to_string(&self.path) {
             for line in text.lines() {
                 let host = line.trim().to_ascii_lowercase();
                 if !host.is_empty() {
-                    self.hosts.insert(host);
+                    hosts.insert(host);
                 }
             }
         }
+        let non_empty = !hosts.is_empty();
+        if let Ok(mut guard) = self.state.write() {
+            guard.0 = mtime;
+            guard.1 = hosts;
+            self.has_hosts.store(non_empty, Ordering::Release);
+        }
     }
 
-    fn is_exempt(&mut self, source_url: &str) -> bool {
-        self.refresh_if_needed();
-        if self.hosts.is_empty() {
+    #[inline]
+    fn maybe_refresh(&self) {
+        let now = monotonic_ms().max(1);
+        let prev = self.last_checked_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < Self::REFRESH_INTERVAL_MS {
+            return;
+        }
+        // Only one caller wins the refresh interval CAS; others skip stat().
+        if self
+            .last_checked_ms
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.refresh_now();
+        }
+    }
+
+    #[inline]
+    fn is_exempt(&self, source_url: &str) -> bool {
+        self.maybe_refresh();
+        if !self.has_hosts.load(Ordering::Acquire) {
             return false;
         }
-        let Some(host) = extract_host(source_url) else {
+        let Some(raw_host) = extract_host_slice(source_url) else {
             return false;
         };
-        let mut candidate = host.as_str();
+        // Fast stack lowercase for typical DNS hostnames (<= 255 bytes).
+        let mut stack_buf = [0u8; 256];
+        let owned_fallback: String;
+        let host: &str = if raw_host.len() <= stack_buf.len() {
+            for (dst, src) in stack_buf.iter_mut().zip(raw_host.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // ASCII lowercasing preserves UTF-8 validity.
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..raw_host.len()]) }
+        } else {
+            owned_fallback = raw_host.to_ascii_lowercase();
+            owned_fallback.as_str()
+        };
+        let Ok(guard) = self.state.read() else {
+            return false;
+        };
+        let hosts = &guard.1;
+        let mut candidate = host;
         loop {
-            if self.hosts.contains(candidate) {
+            if hosts.contains(candidate) {
                 return true;
             }
             match candidate.find('.') {
@@ -73,7 +125,8 @@ impl ExemptHostCache {
     }
 }
 
-fn extract_host(url: &str) -> Option<String> {
+#[inline]
+fn extract_host_slice(url: &str) -> Option<&str> {
     let rest = url.split_once("://").map(|(_, r)| r)?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit('@').next()?;
@@ -81,7 +134,7 @@ fn extract_host(url: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    Some(host)
 }
 
 /// Opaque thread-safe handle exposed over the C ABI to custom WebKit's
@@ -93,7 +146,7 @@ pub struct BarcAdblockEngine {
     engine: Engine,
     rule_count: u64,
     blocked_count: AtomicU64,
-    exempt_cache: Option<Mutex<ExemptHostCache>>,
+    exempt_cache: Option<ExemptHostCache>,
 }
 
 fn parse_options(load_cosmetics: bool) -> ParseOptions {
@@ -171,7 +224,7 @@ fn load_dir_rules(dir: &Path, load_cosmetics: bool) -> Option<BarcAdblockEngine>
         return None;
     }
 
-    let exempt_cache = Some(Mutex::new(ExemptHostCache::new(dir.join("exempt-hosts.txt"))));
+    let exempt_cache = Some(ExemptHostCache::new(dir.join("exempt-hosts.txt")));
     let fp = compute_dir_fingerprint(&paths, load_cosmetics);
     let cache_path = dir.join(format!("barc-adblock-v1-{:016x}.dat", fp));
 
@@ -295,10 +348,8 @@ pub extern "C" fn barc_adblock_should_block(
 
     let handle = unsafe { &*engine };
     if let Some(ref cache) = handle.exempt_cache {
-        if let Ok(mut guard) = cache.lock() {
-            if guard.is_exempt(source_str) {
-                return false;
-            }
+        if cache.is_exempt(source_str) {
+            return false;
         }
     }
 
@@ -421,6 +472,80 @@ pub extern "C" fn barc_bytes_free(ptr: *mut u8, len: usize) {
     }
 }
 
+// MARK: - NetworkProcess upload completion log for hibernation guard
+
+static UPLOAD_STATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+
+#[no_mangle]
+pub extern "C" fn barc_record_upload_completion(
+    rules_dir: *const c_char,
+    doc_host: *const c_char,
+    bytes: u64,
+) {
+    if bytes < 65_536 {
+        return;
+    }
+    let Some(dir_str) = cstr_to_str(rules_dir) else {
+        return;
+    };
+    let Some(raw_host) = cstr_to_str(doc_host) else {
+        return;
+    };
+    let host = raw_host.trim().to_ascii_lowercase();
+    if host.is_empty() || host.contains('\t') || host.contains('\n') || host.contains('\r') {
+        return;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms == 0 {
+        return;
+    }
+    let map = UPLOAD_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return;
+    };
+    let entry = guard.entry(host).or_insert((0, 0));
+    entry.0 = now_ms;
+    entry.1 = entry.1.saturating_add(bytes);
+    if guard.len() > 64 {
+        let mut items: Vec<(String, (u64, u64))> = guard.drain().collect();
+        items.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        items.truncate(64);
+        for (k, v) in items {
+            guard.insert(k, v);
+        }
+    }
+    let mut out = String::with_capacity(guard.len() * 48);
+    for (k, (ts, total)) in guard.iter() {
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(&ts.to_string());
+        out.push('\t');
+        out.push_str(&total.to_string());
+        out.push('\n');
+    }
+    drop(guard);
+
+    let dir = Path::new(dir_str);
+    let _ = fs::create_dir_all(dir);
+    let target = dir.join("recent-uploads.tsv");
+    let tmp = dir.join("recent-uploads.tsv.tmp");
+    if let Ok(mut file) = fs::File::create(&tmp) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        if file.write_all(out.as_bytes()).is_ok() && file.flush().is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +592,28 @@ mod tests {
         assert_eq!(restored, payload.as_slice());
 
         barc_bytes_free(out_ptr, out_len);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exempt_host_cache_matches_subdomains_and_records_uploads() {
+        let dir = std::env::temp_dir().join("barc-core-rs-exempt-upload-test");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let exempt_path = dir.join("exempt-hosts.txt");
+        fs::write(&exempt_path, "Example.COM\n").unwrap();
+
+        let cache = ExemptHostCache::new(exempt_path);
+        assert!(cache.is_exempt("https://sub.example.com/page"));
+        assert!(cache.is_exempt("https://example.com:8443/path"));
+        assert!(!cache.is_exempt("https://notexample.com/"));
+
+        let cdir = CString::new(dir.to_str().unwrap()).unwrap();
+        let chost = CString::new("flow.google.com").unwrap();
+        barc_record_upload_completion(cdir.as_ptr(), chost.as_ptr(), 128 * 1024);
+        let content = fs::read_to_string(dir.join("recent-uploads.tsv")).unwrap();
+        assert!(content.contains("flow.google.com\t"));
+        assert!(content.contains("\t131072\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

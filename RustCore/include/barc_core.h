@@ -54,6 +54,12 @@ int32_t barc_state_read(const char* path, uint8_t** out_data, size_t* out_len);
 /// Frees a buffer returned by `barc_state_read`.
 void barc_bytes_free(uint8_t* ptr, size_t len);
 
+/// Records a completed HTTP upload (>= 64 KB) observed in NetworkProcess
+/// (including Web Worker / Service Worker / sendBeacon uploads) into
+/// `<rules_dir>/recent-uploads.tsv` so Barc's hibernation guard can let the
+/// uploading tab sleep safely once quiet.
+void barc_record_upload_completion(const char* rules_dir, const char* doc_host, uint64_t bytes);
+
 #ifdef __cplusplus
 }
 #endif

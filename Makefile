@@ -100,7 +100,7 @@ SWIFT_FLAGS :=
 endif
 
 build:
-	swift build -c $(CONFIG) $(ARCH_FLAGS) $(SWIFT_FLAGS) $(RAM_LOG_DEFINE) $(RAM_LOG_SCRATCH)
+	swift build -c $(CONFIG) $(ARCH_FLAGS) $(SWIFT_FLAGS) $(WEBKIT_LINK_FLAGS) $(RAM_LOG_DEFINE) $(RAM_LOG_SCRATCH)
 
 # Package the approved Barc artwork; see Tools/make-icon.py.
 icon: $(ICON)
@@ -157,6 +157,8 @@ ifeq ($(CONFIG),release)
 endif
 	@# In Resources, not MacOS: codesign treats anything in MacOS as nested code
 	@# that must carry its own signature, and a shell script cannot.
+	@cp "$(dir $(BIN))barc-control" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
+	@codesign --force --sign "$(if $(strip $(DEV_ID)),$(DEV_ID),-)" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
 	@cp Tools/barc "$(APP_BUNDLE)/Contents/Resources/barc-cli" && chmod +x "$(APP_BUNDLE)/Contents/Resources/barc-cli"
 ifeq ($(strip $(DEV_ID)),)
 	@codesign --force --sign - --identifier "$(BUNDLE_ID)" \

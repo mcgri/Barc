@@ -50,6 +50,9 @@ final class TranslationSessionHost {
             return existing
         }
         let bridge = TranslationBridge(window: window)
+        bridge.onIdle = { [weak self] in
+            self?.bridges.removeValue(forKey: key)
+        }
         let hosting = NSHostingView(rootView: TranslationHostView(bridge: bridge))
         hosting.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
         hosting.autoresizingMask = []
@@ -80,15 +83,23 @@ final class TranslationBridge: ObservableObject {
     @Published var configuration: TranslationSession.Configuration?
     private(set) weak var window: NSWindow?
     var hostingView: NSView?
+    var onIdle: (() -> Void)?
 
     private var queue: [Job] = []
     private var active: Job?
+    private var idleTeardownTask: Task<Void, Never>?
+    /// Tear down the invisible SwiftUI hosting view and Translation session
+    /// after brief inactivity so SwiftUI's AttributeGraph and ML runtime don't
+    /// stay pinned in the UI process for the rest of the day.
+    private static let idleTeardownDelay: Duration = .seconds(60)
 
     init(window: NSWindow) {
         self.window = window
     }
 
     func enqueue(_ job: Job) {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         queue.append(job)
         pump()
     }
@@ -112,6 +123,17 @@ final class TranslationBridge: ObservableObject {
     private func finish() {
         active = nil
         pump()
+        if active == nil && queue.isEmpty {
+            idleTeardownTask?.cancel()
+            idleTeardownTask = Task { [weak self] in
+                do { try await Task.sleep(for: Self.idleTeardownDelay) } catch { return }
+                guard let self, self.active == nil, self.queue.isEmpty else { return }
+                self.configuration = nil
+                self.hostingView?.removeFromSuperview()
+                self.hostingView = nil
+                self.onIdle?()
+            }
+        }
     }
 
     /// Called by SwiftUI with a live session whenever `configuration`

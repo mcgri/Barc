@@ -22,7 +22,7 @@ VERSION="$version" BUILD_NUMBER="$build_number" \
   ./Tools/bundle-custom-webkit.sh "$app"
 
 # Ensure the local RAM history log is not present in the shipped binary.
-if grep -q "barc-local-ram-log" "$app/Contents/MacOS/Barc-bin"; then
+if grep -q "barc-local-ram-log" "$app/Contents/MacOS/Barc"; then
   echo "error: local RAM history log found in release binary; refusing to package." >&2
   exit 1
 fi
@@ -56,10 +56,12 @@ Requires macOS 26.5 or later on Apple Silicon (arm64).
 Drag Barc.app onto Applications, then open Barc from Applications.
 
 Includes:
-- Custom-compiled WebKit (libpas 50 ms scavenger, 0-cap WebProcessCache,
-  1.15x x 1.35x GPU tile coverage, 16 MB MemoryCache cap).
-- Embedded RustCore (Brave adblock-rust in WebKit NetworkProcess + LZ4
-  out-of-line interactionState blobs).
+- Custom-compiled WebKit (WeakObjCPtr WKUserContentController leak fix,
+  200 ms libpas scavenger with 2 s deep sleep, 0-cap WebProcessCache,
+  1.15x x 1.35x GPU tile coverage, 8 MB IOSurfacePool cap, full GPUProcess
+  memory relief, 16 MB MemoryCache cap, NetworkProcess upload tracking).
+- Embedded RustCore (lock-free Brave adblock-rust at opt-level=3 in WebKit
+  NetworkProcess + LZ4 out-of-line interactionState and archive blobs).
 
 This local build is ad-hoc signed, not Developer ID signed or notarized.
 INSTALL

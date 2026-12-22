@@ -170,6 +170,7 @@ final class WebAppWindowController: NSWindowController, NSWindowDelegate {
         webView.uiDelegate = nil
         webView.stopLoading()
         webView.removeFromSuperview()
+        WebViewRetirement.releaseContentController(of: webView)
         WebViewRetirement.shared.retire(webView)
         onClose?(self)
     }

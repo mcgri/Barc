@@ -27,6 +27,16 @@ final class WebViewRetirement {
         self.uptime = uptime
     }
 
+    /// Breaks WebKit's `WKUserContentController` <-> `ScriptMessageHandlerDelegate`
+    /// strong retain cycle and drops user scripts/content rule lists immediately
+    /// when a web view is permanently torn down.
+    static func releaseContentController(of view: WKWebView) {
+        let controller = view.configuration.userContentController
+        controller.removeAllScriptMessageHandlers()
+        controller.removeAllUserScripts()
+        controller.removeAllContentRuleLists()
+    }
+
     func retire(_ view: WKWebView) {
         WebEnvironment.shared.markRetired(true, view: view)
         pending.setObject(Deadline(uptime() + delay), forKey: view)
@@ -75,6 +85,7 @@ final class WebViewRetirement {
             guard pending.object(forKey: view) === deadline,
                   view.superview == nil, view.window == nil else { continue }
             pending.removeObject(forKey: view)
+            Self.releaseContentController(of: view)
             view.stopLoading()
             view.interactionState = state
         }

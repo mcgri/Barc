@@ -27,10 +27,18 @@ enum WebFontStyling {
     /// `WKUserContentController` can only remove all scripts at once, so the
     /// others are read back and re-added around the change.
     static func install(_ fonts: WebFonts, in controller: WKUserContentController) {
-        let others = controller.userScripts.filter { !$0.source.hasPrefix(marker) }
+        let newScript = script(for: fonts)
+        let existing = controller.userScripts
+        let hasExisting = existing.contains { $0.source.hasPrefix(marker) }
+        if !hasExisting {
+            if let newScript { controller.addUserScript(newScript) }
+            return
+        }
+        if let newScript, existing.contains(where: { $0.source == newScript.source }) { return }
+        let others = existing.filter { !$0.source.hasPrefix(marker) }
         controller.removeAllUserScripts()
         for script in others { controller.addUserScript(script) }
-        if let script = script(for: fonts) { controller.addUserScript(script) }
+        if let newScript { controller.addUserScript(newScript) }
     }
 
     /// Restyles a live page, and lines up the new sheet for its next load.

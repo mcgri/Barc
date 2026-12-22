@@ -298,6 +298,7 @@ public final class WebPanelViewController: NSViewController, WKNavigationDelegat
             view.removeFromSuperview()
             webViewCache[id] = nil
             hiddenSince[id] = nil
+            WebViewRetirement.releaseContentController(of: view)
             WebViewRetirement.shared.retire(view)
             await Task.yield()
         }

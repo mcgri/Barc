@@ -38,6 +38,11 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         /// new document load or cross-host navigation.
         var importedFileHost: String?
         var importedMainToken: String?
+        /// Wall-clock timestamp (ms since Unix epoch) when the latest file import
+        /// was recorded, used to match Web Worker / NetworkProcess uploads.
+        var importedAtEpochMS: UInt64 = 0
+        /// Last cumulative bytes already accounted for from NetworkProcess uploads.
+        var accountedNetworkUploadBytes: UInt64 = 0
         var protection = "Waiting for page safety check"
         /// Which field or request the refusal is about, for the measurement log.
         var protectionDetail = ""
@@ -102,16 +107,17 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         let world: WKContentWorld
     }
 
+    private static let cachedScripts: [(name: String, world: WKContentWorld, script: WKUserScript)] = [
+        ("barcDraftGuard", .defaultClient, WKUserScript(source: PageHibernationGuard.draftsScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient)),
+        ("barcWorkGuard", .page, WKUserScript(source: PageHibernationGuard.workScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+    ]
+
     func attach(_ controller: WKUserContentController) {
         guard !controllers.contains(controller) else { return }
         controllers.add(controller)
-        for (name, world, script) in [
-            ("barcDraftGuard", WKContentWorld.defaultClient, Self.draftsScript),
-            ("barcWorkGuard", WKContentWorld.page, Self.workScript)
-        ] {
-            controller.add(self, contentWorld: world, name: name)
-            controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
-                                                  forMainFrameOnly: false, in: world))
+        for entry in Self.cachedScripts {
+            controller.add(self, contentWorld: entry.world, name: entry.name)
+            controller.addUserScript(entry.script)
         }
     }
 
@@ -213,10 +219,13 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
     }
 
     private func recordImport(_ files: ImportedFiles, in view: WKWebView, page: Page) {
+        let host = view.url?.host()?.lowercased() ?? ""
         page.imports.append(files)
         page.importsUploaded = false
-        page.importedFileHost = view.url?.host()?.lowercased() ?? ""
+        page.importedFileHost = host
         page.importedMainToken = page.mainTokens["barcDraftGuard"]
+        page.importedAtEpochMS = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        page.accountedNetworkUploadBytes = networkUploadLedger(for: host)?.bytes ?? 0
         page.activityRevision += 1
         page.approvedRevision = nil
         page.protection = Self.importedFileReason
@@ -228,6 +237,37 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         page.importsUploaded = false
         page.importedFileHost = nil
         page.importedMainToken = nil
+        page.importedAtEpochMS = 0
+        page.accountedNetworkUploadBytes = 0
+    }
+
+    /// Cached reader for `filter-lists/recent-uploads.tsv` written by custom
+    /// WebKit's `NetworkProcess` via `RustCore` when large HTTP uploads (>=64 KB)
+    /// succeed — including uploads from Web Workers, Service Workers, and `sendBeacon`.
+    private var uploadLedgerMtime: Date?
+    private var uploadLedger: [String: (timestampMS: UInt64, bytes: UInt64)] = [:]
+
+    private func networkUploadLedger(for host: String) -> (timestampMS: UInt64, bytes: UInt64)? {
+        guard !host.isEmpty, Bundle.main.bundleIdentifier != nil else { return nil }
+        let file = AppPaths.supportDirectory.appending(path: "filter-lists/recent-uploads.tsv")
+        guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey]),
+              let mtime = values.contentModificationDate else { return nil }
+        if mtime != uploadLedgerMtime {
+            uploadLedgerMtime = mtime
+            var parsed: [String: (UInt64, UInt64)] = [:]
+            if let text = try? String(contentsOf: file, encoding: .utf8) {
+                for line in text.split(separator: "\n") {
+                    let cols = line.split(separator: "\t")
+                    if cols.count >= 3,
+                       let ts = UInt64(cols[1]),
+                       let bytes = UInt64(cols[2]) {
+                        parsed[String(cols[0]).lowercased()] = (ts, bytes)
+                    }
+                }
+            }
+            uploadLedger = parsed
+        }
+        return uploadLedger[host]
     }
 
     static let importedFileReason = "A file added to this page may not be saved"
@@ -269,6 +309,23 @@ final class PageHibernationGuard: NSObject, WKScriptMessageHandler {
         let sameHost = importedHost.isEmpty || currentHost == importedHost
         let sameDoc = page.importedMainToken == nil || page.mainTokens["barcDraftGuard"] == page.importedMainToken
         guard sameHost && sameDoc else { Self.forgetImports(page); return false }
+        // Reconcile any large HTTP uploads observed by custom WebKit's
+        // NetworkProcess (covers Web Workers, Service Workers, and GCS PUTs
+        // invisible to page-world XHR/fetch hooks).
+        if !page.imports.allSatisfy(\.isUploaded),
+           let ledger = networkUploadLedger(for: importedHost),
+           ledger.timestampMS >= page.importedAtEpochMS,
+           ledger.bytes > page.accountedNetworkUploadBytes {
+            let delta = Int(min(ledger.bytes - page.accountedNetworkUploadBytes, UInt64(Int.max)))
+            page.accountedNetworkUploadBytes = ledger.bytes
+            let ageSeconds = max(0, (Date().timeIntervalSince1970 * 1000 - Double(ledger.timestampMS)) / 1000)
+            let uploadUptime = max(0, ProcessInfo.processInfo.systemUptime - ageSeconds)
+            for index in page.imports.indices {
+                if page.imports[index].requestFinished(size: delta, files: [], succeeded: true) {
+                    page.lastUploadAt = max(page.lastUploadAt, uploadUptime)
+                }
+            }
+        }
         guard page.imports.allSatisfy(\.isUploaded),
               ProcessInfo.processInfo.systemUptime - page.lastUploadAt >= uploadSettleTime else { return true }
         page.imports = []

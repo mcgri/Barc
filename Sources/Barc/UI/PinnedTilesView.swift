@@ -531,7 +531,7 @@ private final class PinnedTileView: NSView,NSDraggingSource {
         if canReset?() == true {
             let reset = NSMenuItem(title: "Reset Tab", action: #selector(resetFromMenu), keyEquivalent: "")
             reset.target = self
-            reset.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
+            reset.image = SymbolImageCache.image(named: "arrow.uturn.backward")
             menu.addItem(reset)
             menu.addItem(.separator())
         }
@@ -542,7 +542,7 @@ private final class PinnedTileView: NSView,NSDraggingSource {
         menu.addItem(.separator())
         let unpin = NSMenuItem(title: "Unpin", action: #selector(removeFromMenu), keyEquivalent: "")
         unpin.target = self
-        unpin.image = NSImage(systemSymbolName: "pin.slash", accessibilityDescription: nil)
+        unpin.image = SymbolImageCache.image(named: "pin.slash")
         menu.addItem(unpin)
         return menu
     }
@@ -566,8 +566,7 @@ private final class EmptyFavoritesHint: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = true
-        icon.image = NSImage(systemSymbolName: "star.circle.fill", accessibilityDescription: nil)
-        icon.symbolConfiguration = .init(pointSize: 19, weight: .regular)
+        icon.image = SymbolImageCache.image(named: "star.circle.fill", pointSize: 19, weight: .regular)
         icon.imageScaling = .scaleProportionallyDown
         title.font = .systemFont(ofSize: 13, weight: .medium)
         title.alignment = .center

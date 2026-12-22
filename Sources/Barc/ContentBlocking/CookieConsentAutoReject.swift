@@ -44,20 +44,26 @@ final class CookieConsentAutoReject: NSObject, WKScriptMessageHandler {
         NotificationCenter.default.post(name: .cookieBannerDidAutoReject, object: self)
     }
 
+    private static let cachedUserScript = WKUserScript(
+        source: CookieConsentAutoReject.source,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: false,
+        in: .defaultClient
+    )
+
     private func apply(to controller: WKUserContentController) {
-        let others = controller.userScripts.filter { $0.source != Self.source }
+        let shouldEnable = settings.autoRejectCookieBanners
+        let existing = controller.userScripts
+        let hasScript = existing.contains { $0.source == Self.source }
+        if shouldEnable {
+            guard !hasScript else { return }
+            controller.addUserScript(Self.cachedUserScript)
+            return
+        }
+        guard hasScript else { return }
+        let others = existing.filter { $0.source != Self.source }
         controller.removeAllUserScripts()
         for script in others { controller.addUserScript(script) }
-        if settings.autoRejectCookieBanners {
-            controller.addUserScript(
-                WKUserScript(
-                    source: Self.source,
-                    injectionTime: .atDocumentEnd,
-                    forMainFrameOnly: false,
-                    in: .defaultClient
-                )
-            )
-        }
     }
 
     static let source = #"""

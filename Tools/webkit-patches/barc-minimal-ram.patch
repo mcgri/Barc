@@ -272,7 +272,7 @@ index af6d7fbc0e..ec49c7d4ef 100644
      return creationTime - timeThreshold;
  }
 diff --git a/Source/WebCore/platform/graphics/cg/IOSurfacePool.h b/Source/WebCore/platform/graphics/cg/IOSurfacePool.h
-index 0acc431c1d..dd06c72b54 100644
+index 0acc431c1d..2636ed43d3 100644
 --- a/Source/WebCore/platform/graphics/cg/IOSurfacePool.h
 +++ b/Source/WebCore/platform/graphics/cg/IOSurfacePool.h
 @@ -73,12 +73,13 @@ private:
@@ -280,14 +280,14 @@ index 0acc431c1d..dd06c72b54 100644
      // on apple.com/iphone-duo: 64 MB -> 84% hit rate, owned-unmapped p90/p95 518/587 MB; 256 MB ->
      // 93% and 455/483 MB, despite holding ~166 MB more surfaces.
 -    static constexpr size_t defaultMaximumBytesCached { 256 * MB };
-+    /* Barc minimal-RAM tuning: cap per-process IOSurfacePool to 16 MB (4 MB non-volatile in-use). */
-+    static constexpr size_t defaultMaximumBytesCached { 16 * MB };
++    /* Barc minimal-RAM tuning: cap per-pool IOSurfacePool to 8 MB (2 MB non-volatile in-use) since GPUProcess keeps one pool per WebContent connection. */
++    static constexpr size_t defaultMaximumBytesCached { 8 * MB };
      // in-use surfaces can't be immediately recycled but may be available soon. We should
      // limit caching in use surfaces so that we don't end up with a pool of surfaces we
      // can't readily recycle.
  #if PLATFORM(MAC)
 -    static constexpr size_t maximumInUseBytes = 0.5 * defaultMaximumBytesCached;
-+    static constexpr size_t maximumInUseBytes { 4 * MB };
++    static constexpr size_t maximumInUseBytes { 2 * MB };
  #else
      // 32 MB is chosen for iOS as it is approximately the size of a set of front and back buffer
      // for 4 page tiles of dimensions 1024x1024. This should provide a good trade off of soon to be
@@ -367,22 +367,54 @@ index caf87cfe65..5ba12e5358 100644
  private:
      friend class GridTrackSizingAlgorithm;
      friend class GridTrackSizingAlgorithmStrategy;
+diff --git a/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp b/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
+index a71a1c6250..48b7b84edb 100644
+--- a/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
++++ b/Source/WebKit/GPUProcess/GPUConnectionToWebProcess.cpp
+@@ -601,6 +601,13 @@ void GPUConnectionToWebProcess::lowMemoryHandler(Critical critical, Synchronous
+ {
+     if (m_sharedResourceCache)
+         m_sharedResourceCache->lowMemoryHandler();
++    /* Barc minimal-RAM tuning: flush RemoteRenderingBackend cached display lists/resources on memory pressure. */
++    for (auto& backend : m_remoteRenderingBackendMap.values()) {
++        Ref protectedBackend { *backend.get() };
++        protectedBackend->workQueue().dispatch([protectedBackend = WTF::move(protectedBackend)] {
++            protectedBackend->releaseMemory();
++        });
++    }
+ #if ENABLE(VIDEO)
+     protect(videoFrameObjectHeap())->lowMemoryHandler();
+ #endif
 diff --git a/Source/WebKit/GPUProcess/GPUProcess.cpp b/Source/WebKit/GPUProcess/GPUProcess.cpp
-index 68b11466b1..a65812e077 100644
+index 68b11466b1..b21dd489ba 100644
 --- a/Source/WebKit/GPUProcess/GPUProcess.cpp
 +++ b/Source/WebKit/GPUProcess/GPUProcess.cpp
-@@ -246,8 +246,8 @@ void GPUProcess::lowMemoryHandler(Critical critical, Synchronous synchronous)
+@@ -56,7 +56,11 @@
+ #include <WebCore/NowPlayingManager.h>
+ #include <wtf/Borrow.h>
+ #include <wtf/CallbackAggregator.h>
++#include <wtf/FastMalloc.h>
+ #include <wtf/Language.h>
++#if PLATFORM(COCOA)
++#include <malloc/malloc.h>
++#endif
+ #include <wtf/LogInitialization.h>
+ #include <wtf/MemoryPressureHandler.h>
+ #include <wtf/OptionSet.h>
+@@ -246,8 +250,10 @@ void GPUProcess::lowMemoryHandler(Critical critical, Synchronous synchronous)
      WebCore::releaseGraphicsMemory(critical, synchronous);
  
  #if PLATFORM(COCOA)
 -    if (critical == Critical::Yes)
 -        WebCore::IOSurface::releaseCGIOSurfaceContextResources();
-+    /* Barc minimal-RAM tuning: collect CoreAnimation backing stores on non-critical pressure too. */
++    /* Barc minimal-RAM tuning: collect CoreAnimation backing stores and return freed heap pages on non-critical pressure too. */
 +    WebCore::IOSurface::releaseCGIOSurfaceContextResources();
++    WTF::releaseFastMallocFreeMemory();
++    malloc_zone_pressure_relief(nullptr, 0);
  #endif
  }
  
-@@ -262,6 +262,9 @@ void GPUProcess::initializeGPUProcess(GPUProcessCreationParameters&& parameters,
+@@ -262,6 +268,9 @@ void GPUProcess::initializeGPUProcess(GPUProcessCreationParameters&& parameters,
      WebCore::initializeCommonAtomStrings();
  
      auto& memoryPressureHandler = MemoryPressureHandler::singleton();
@@ -427,6 +459,18 @@ index 6fc60811a4..bd6c2f6751 100644
  
      return allSucceeded;
  }
+diff --git a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
+index a59c156a6c..b38de72dd0 100644
+--- a/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
++++ b/Source/WebKit/GPUProcess/graphics/RemoteRenderingBackend.h
+@@ -167,6 +167,7 @@ private:
+     void createDisplayListRecorder(RemoteDisplayListRecorderIdentifier);
+     void sinkDisplayListRecorderIntoDisplayList(RemoteDisplayListRecorderIdentifier, RemoteDisplayListIdentifier);
+     void releaseDisplayList(RemoteDisplayListIdentifier);
++    friend class GPUConnectionToWebProcess;
+     void destroyGetPixelBufferSharedMemory();
+     void nativeImageBitmap(WebCore::RenderingResourceIdentifier imageIdentifier, CompletionHandler<void(std::optional<WebCore::ShareableBitmap::Handle>)>&&);
+     void cacheNativeImage(WebCore::ShareableBitmap::Handle&&, WebCore::RenderingResourceIdentifier);
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 index 929d4b12b0..760240425d 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
@@ -442,21 +486,24 @@ index 929d4b12b0..760240425d 100644
              if (RefPtr process = weakThis.get())
                  process->lowMemoryHandler(critical);
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 91e708627c..0571d23952 100644
+index 91e708627c..64756e0170 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-@@ -127,6 +127,10 @@
+@@ -127,7 +127,13 @@
  #if PLATFORM(COCOA)
  #include "NetworkDataTaskCocoa.h"
  #include "PathsBlockedForSandboxExtensions.h"
 +#include <cstdlib>
 +#include <dlfcn.h>
++#include <limits>
 +#include <mach-o/dyld.h>
 +#include <string>
  #include <wtf/cocoa/RuntimeApplicationChecksCocoa.h>
++#include <wtf/text/StringToIntegerConversion.h>
  #endif
  
-@@ -272,6 +276,127 @@ bool NetworkResourceLoader::isSynchronous() const
+ #define LOADER_RELEASE_LOG_WITH_THIS(thisPtr, fmt, ...) RELEASE_LOG(Network, "%p - [pageProxyID=%" PRIu64 ", webPageID=%" PRIu64 ", frameID=%" PRIu64 ", resourceID=%" PRIu64 ", isMainResource=%d, destination=%u, isSynchronous=%d] NetworkResourceLoader::" fmt, WTF::getPtr(thisPtr), thisPtr->webPageProxyID().toUInt64(), thisPtr->pageID().toUInt64(), thisPtr->frameID().toUInt64(), thisPtr->coreIdentifier().toUInt64(), thisPtr->isMainResource(), static_cast<unsigned>(thisPtr->m_parameters.options.destination), thisPtr->isSynchronous(), ##__VA_ARGS__)
+@@ -272,6 +278,170 @@ bool NetworkResourceLoader::isSynchronous() const
      return !!m_synchronousLoadData;
  }
  
@@ -466,9 +513,12 @@ index 91e708627c..0571d23952 100644
 +struct BarcRustAdblockState {
 +    using NewFromDirFn = void* (*)(const char*, bool);
 +    using ShouldBlockFn = bool (*)(const void*, const char*, const char*, const char*);
++    using RecordUploadFn = void (*)(const char*, const char*, uint64_t);
 +
 +    void* engine { nullptr };
 +    ShouldBlockFn shouldBlock { nullptr };
++    RecordUploadFn recordUpload { nullptr };
++    std::string rulesDir;
 +
 +    BarcRustAdblockState()
 +    {
@@ -500,16 +550,14 @@ index 91e708627c..0571d23952 100644
 +
 +        auto newFromDir = reinterpret_cast<NewFromDirFn>(dlsym(handle, "barc_adblock_new_from_dir"));
 +        auto blockFn = reinterpret_cast<ShouldBlockFn>(dlsym(handle, "barc_adblock_should_block"));
-+        if (!newFromDir || !blockFn)
-+            return;
++        recordUpload = reinterpret_cast<RecordUploadFn>(dlsym(handle, "barc_record_upload_completion"));
 +
-+        std::string rulesDir;
 +        if (const char* envDir = std::getenv("BARC_ADBLOCK_RULES_DIR"); envDir && envDir[0])
 +            rulesDir = envDir;
 +        else if (const char* home = std::getenv("HOME"); home && home[0])
 +            rulesDir = std::string(home) + "/Library/Application Support/io.github.mcgri.Barc/filter-lists";
 +
-+        if (rulesDir.empty())
++        if (rulesDir.empty() || !newFromDir || !blockFn)
 +            return;
 +
 +        engine = newFromDir(rulesDir.c_str(), false);
@@ -517,6 +565,12 @@ index 91e708627c..0571d23952 100644
 +            shouldBlock = blockFn;
 +    }
 +};
++
++static BarcRustAdblockState& barcRustAdblockState()
++{
++    static NeverDestroyed<BarcRustAdblockState> state;
++    return state.get();
++}
 +
 +static const char* barcResourceTypeForRequest(WebCore::FetchOptions::Destination destination, bool keepAlive)
 +{
@@ -566,7 +620,7 @@ index 91e708627c..0571d23952 100644
 +
 +static bool barcRustAdblockShouldBlock(const URL& requestURL, const NetworkResourceLoadParameters& parameters, const ResourceRequest& request)
 +{
-+    static BarcRustAdblockState state;
++    auto& state = barcRustAdblockState();
 +    if (!state.engine || !state.shouldBlock)
 +        return false;
 +    auto urlUTF8 = requestURL.string().utf8();
@@ -578,13 +632,49 @@ index 91e708627c..0571d23952 100644
 +        barcResourceTypeForRequest(parameters.options.destination, parameters.options.keepAlive));
 +}
 +
++static void barcRustRecordUploadIfNeeded(const NetworkResourceLoadParameters& parameters, const ResourceRequest& request, const ResourceResponse& response, const NetworkLoadMetrics& metrics)
++{
++    auto& state = barcRustAdblockState();
++    if (!state.recordUpload || state.rulesDir.empty())
++        return;
++    int status = response.httpStatusCode();
++    if (status < 200 || status >= 300)
++        return;
++    auto method = request.httpMethod();
++    if (method != "POST"_s && method != "PUT"_s && method != "PATCH"_s)
++        return;
++    uint64_t bytes = 0;
++    if (auto contentLength = request.httpHeaderField(WebCore::HTTPHeaderName::ContentLength); !contentLength.isNull())
++        bytes = parseInteger<uint64_t>(contentLength).value_or(0);
++    if (bytes < 65536 && metrics.additionalNetworkLoadMetricsForWebInspector) {
++        uint64_t sent = metrics.additionalNetworkLoadMetricsForWebInspector->requestBodyBytesSent;
++        if (sent != std::numeric_limits<uint64_t>::max() && sent > bytes)
++            bytes = sent;
++    }
++    if (bytes < 65536) {
++        if (RefPtr body = request.httpBody()) {
++            uint64_t bodyLen = body->lengthInBytes();
++            if (bodyLen > bytes)
++                bytes = bodyLen;
++        }
++    }
++    if (bytes < 65536)
++        return;
++    const URL& docURL = barcEffectiveDocumentURL(parameters, request);
++    auto host = docURL.host();
++    if (host.isEmpty())
++        return;
++    auto hostUTF8 = host.utf8();
++    state.recordUpload(state.rulesDir.c_str(), reinterpret_cast<const char*>(hostUTF8.data()), bytes);
++}
++
 +} // namespace
 +#endif
 +
  void NetworkResourceLoader::start()
  {
      startRequest(originalRequest());
-@@ -282,6 +407,15 @@ void NetworkResourceLoader::startRequest(const ResourceRequest& newRequest)
+@@ -282,6 +452,15 @@ void NetworkResourceLoader::startRequest(const ResourceRequest& newRequest)
      ASSERT(RunLoop::isMain());
      LOADER_RELEASE_LOG("startRequest: hasNetworkLoadChecker=%d", !!m_networkLoadChecker);
  
@@ -600,7 +690,18 @@ index 91e708627c..0571d23952 100644
      m_networkActivityTracker = protect(connectionToWebProcess())->startTrackingResourceLoad(pageID(), coreIdentifier(), isMainFrameLoad());
  
      ASSERT(!m_wasStarted);
-@@ -1996,6 +2130,17 @@ void NetworkResourceLoader::willSendRedirectedRequestInternal(ResourceRequest&&
+@@ -1833,6 +2012,10 @@ void NetworkResourceLoader::didFinishLoading(const NetworkLoadMetrics& originalN
+ 
+     LOADER_RELEASE_LOG("didFinishLoading: (numBytesReceived=%zd, hasCacheEntryForValidation=%d)", m_numBytesReceived, !!m_cacheEntryForValidation);
+ 
++#if PLATFORM(COCOA)
++    barcRustRecordUploadIfNeeded(m_parameters, originalRequest(), m_response, networkLoadMetrics);
++#endif
++
+     // rdar://149080634: We can remove this when we finish investigating the logout issues.
+     if (m_response.httpStatusCode() >= httpStatus400BadRequest && networkLoadMetrics.additionalNetworkLoadMetricsForWebInspector) {
+         const auto& requestMetrics = networkLoadMetrics.additionalNetworkLoadMetricsForWebInspector;
+@@ -1996,6 +2179,17 @@ void NetworkResourceLoader::willSendRedirectedRequestInternal(ResourceRequest&&
      if (!m_firstResponseURL.isValid())
          m_firstResponseURL = redirectResponse.url();
  
@@ -618,7 +719,7 @@ index 91e708627c..0571d23952 100644
  #if ENABLE(CONTENT_FILTERING)
      if (m_contentFilter) {
          auto redirectResponseForContentFilter = redirectResponse;
-@@ -3026,6 +3171,15 @@ void NetworkResourceLoader::startWithServiceWorker()
+@@ -3026,6 +3220,15 @@ void NetworkResourceLoader::startWithServiceWorker()
              return;
          }
  
@@ -634,7 +735,7 @@ index 91e708627c..0571d23952 100644
          ASSERT(!protectedThis->m_serviceWorkerFetchTask);
          protectedThis->m_serviceWorkerFetchTask = protect(protectedThis->connectionToWebProcess())->createFetchTask(protectedThis, request);
          if (protectedThis->m_serviceWorkerFetchTask) {
-@@ -3070,6 +3224,15 @@ void NetworkResourceLoader::serviceWorkerDidNotHandle(ServiceWorkerFetchTask* fe
+@@ -3070,6 +3273,15 @@ void NetworkResourceLoader::serviceWorkerDidNotHandle(ServiceWorkerFetchTask* fe
          auto newRequest = serviceWorkerFetchTask->takeRequest();
          m_serviceWorkerFetchTask = nullptr;
  
@@ -755,6 +856,54 @@ index 6bb33dff5d..3890a586bc 100644
      static constexpr auto volatileSecondaryBackingStoreAgeThreshold = 200_ms;
  
      WeakRef<RemoteLayerTreeContext> m_layerTreeContext;
+diff --git a/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm b/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm
+index efe024a916..ff6a9726c2 100644
+--- a/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm
++++ b/Source/WebKit/UIProcess/API/Cocoa/WKUserContentController.mm
+@@ -50,6 +50,7 @@
+ #import <WebCore/WebCoreObjCExtras.h>
+ #import <wtf/Scope.h>
+ #import <wtf/TZoneMallocInlines.h>
++#import <wtf/WeakObjCPtr.h>
+ #import <wtf/cocoa/SpanCocoa.h>
+ #import <wtf/spi/cocoa/MachVMSPI.h>
+ 
+@@ -155,13 +156,18 @@ public:
+             if (!page.cocoaView())
+                 return replyHandler(makeUnexpected("The WKWebView was deallocated before the message was delivered"_s));
+ 
++            /* Barc leak fix: hold WKUserContentController weakly to avoid permanent retain cycles. */
++            RetainPtr controller = m_controller.get();
++            if (!controller)
++                return replyHandler(makeUnexpected("The WKUserContentController was deallocated before the message was delivered"_s));
++
+             RetainPtr message = wrapper(API::ScriptMessage::create(jsMessage.toID(), page, API::FrameInfo::create(WTF::move(frameInfoData)), RetainPtr { m_name }, world));
+ 
+             if (m_supportsAsyncReply) {
+                 __block auto handler = CompletionHandlerWithFinalizer<void(std::expected<WebKit::JavaScriptEvaluationResult, String>&&)>(WTF::move(replyHandler), [](auto& function) {
+                     function(makeUnexpected("WKWebView API client did not respond to this postMessage"_s));
+                 });
+-                [(id<WKScriptMessageHandlerWithReply>)m_handler.get() userContentController:m_controller.get() didReceiveScriptMessage:message.get() replyHandler:^(id result, NSString *errorMessage) {
++                [(id<WKScriptMessageHandlerWithReply>)m_handler.get() userContentController:controller.get() didReceiveScriptMessage:message.get() replyHandler:^(id result, NSString *errorMessage) {
+                     if (!handler)
+                         [NSException raise:NSInternalInconsistencyException format:@"replyHandler passed to userContentController:didReceiveScriptMessage:replyHandler: should not be called twice"];
+ 
+@@ -176,13 +182,13 @@ public:
+                 return;
+             }
+ 
+-            [(id<WKScriptMessageHandler>)m_handler.get() userContentController:m_controller.get() didReceiveScriptMessage:message.get()];
++            [(id<WKScriptMessageHandler>)m_handler.get() userContentController:controller.get() didReceiveScriptMessage:message.get()];
+             replyHandler(makeUnexpected(String()));
+         }
+     }
+ 
+ private:
+-    const RetainPtr<WKUserContentController> m_controller;
++    WeakObjCPtr<WKUserContentController> m_controller;
+     const RetainPtr<id> m_handler;
+     const RetainPtr<NSString> m_name;
+     const bool m_supportsAsyncReply { false };
 diff --git a/Source/WebKit/UIProcess/WebProcessCache.cpp b/Source/WebKit/UIProcess/WebProcessCache.cpp
 index a5a3432e46..41fc932f77 100644
 --- a/Source/WebKit/UIProcess/WebProcessCache.cpp
@@ -780,7 +929,7 @@ index a5a3432e46..41fc932f77 100644
  
  void WebProcessCache::setCachedProcessSuspensionDelayForTesting(Seconds delay)
 diff --git a/Source/WebKit/WebProcess/WebProcess.cpp b/Source/WebKit/WebProcess/WebProcess.cpp
-index 59b0d3c56f..f53d9001f8 100644
+index 59b0d3c56f..b3cb635cb1 100644
 --- a/Source/WebKit/WebProcess/WebProcess.cpp
 +++ b/Source/WebKit/WebProcess/WebProcess.cpp
 @@ -303,12 +303,11 @@
@@ -799,7 +948,7 @@ index 59b0d3c56f..f53d9001f8 100644
  #endif
  
  namespace WebKit {
-@@ -2114,6 +2113,12 @@ void WebProcess::nonVisibleProcessEarlyMemoryCleanupTimerFired()
+@@ -2114,10 +2113,17 @@ void WebProcess::nonVisibleProcessEarlyMemoryCleanupTimerFired()
  
      destroyDecodedDataForAllImages();
  
@@ -812,17 +961,32 @@ index 59b0d3c56f..f53d9001f8 100644
  #if PLATFORM(COCOA) || PLATFORM(WPE) || PLATFORM(GTK)
  #if PLATFORM(COCOA)
      destroyRenderingResources();
-@@ -2155,7 +2160,7 @@ void WebProcess::nonVisibleProcessMemoryCleanupTimerFired()
+ #endif
++    WTF::releaseFastMallocFreeMemory();
+     releaseSystemMallocMemory();
+ #endif
+ }
+@@ -2155,9 +2161,16 @@ void WebProcess::nonVisibleProcessMemoryCleanupTimerFired()
      if (m_processType == ProcessType::CachedWebContent || areAllPagesSuspended())
          return;
  
 -    WebCore::releaseMemory(Critical::Yes, Synchronous::No, MaintainBackForwardCache::Yes, MaintainMemoryCache::No);
-+    WebCore::releaseMemory(Critical::Yes, Synchronous::No, MaintainBackForwardCache::No, MaintainMemoryCache::No);
-     for (auto& page : m_pageMap.values())
+-    for (auto& page : m_pageMap.values())
++    /* Barc minimal-RAM tuning: synchronous GC + volatile layers + allocator scavenge on hidden processes. */
++    WebCore::releaseMemory(Critical::Yes, Synchronous::Yes, MaintainBackForwardCache::No, MaintainMemoryCache::No);
++    for (auto& page : m_pageMap.values()) {
          page->releaseMemory(Critical::Yes);
++#if PLATFORM(COCOA)
++        page->markLayersVolatile();
++#endif
++    }
++    WTF::releaseFastMallocFreeMemory();
++    releaseSystemMallocMemory();
  }
+ #endif
+ 
 diff --git a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
-index 82e65dd15d..6d4bfdd5bb 100644
+index 82e65dd15d..71f0e13d13 100644
 --- a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
 +++ b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
 @@ -59,26 +59,28 @@ pas_scavenger_state pas_scavenger_current_state = pas_scavenger_state_no_thread;
@@ -830,33 +994,33 @@ index 82e65dd15d..6d4bfdd5bb 100644
  pas_scavenger_data* pas_scavenger_data_instance = NULL;
  
 -double pas_scavenger_deep_sleep_timeout_in_milliseconds = 10. * 1000.;
-+/* Barc minimal-RAM tuning: return freed bmalloc/libpas pages aggressively
-+ * instead of retaining 70%+ dirty fragmentation across WebContent processes. */
-+double pas_scavenger_deep_sleep_timeout_in_milliseconds = 3. * 1000.;
++/* Barc minimal-RAM tuning: return freed bmalloc/libpas pages without excessive 20 Hz wakeups
++ * (5 Hz active scavenging, fast 2 s deep sleep, ~1.6 s TLC decommit). */
++double pas_scavenger_deep_sleep_timeout_in_milliseconds = 2. * 1000.;
  #ifdef PAS_LIBMALLOC
  double pas_scavenger_period_in_milliseconds = 10.;
  uint64_t pas_scavenger_max_epoch_delta = 10ll * 1000ll * 1000ll;
  #else
  #if PAS_OS(DARWIN) && PAS_X86_64
 -double pas_scavenger_period_in_milliseconds = 125.;
-+double pas_scavenger_period_in_milliseconds = 60.;
++double pas_scavenger_period_in_milliseconds = 200.;
  #else
 -double pas_scavenger_period_in_milliseconds = 100.;
-+double pas_scavenger_period_in_milliseconds = 50.;
++double pas_scavenger_period_in_milliseconds = 200.;
  #endif
  #if PAS_PLATFORM(MAC)
 -uint64_t pas_scavenger_max_epoch_delta = 600ll * 1000ll * 1000ll;
-+uint64_t pas_scavenger_max_epoch_delta = 100ll * 1000ll * 1000ll;
++uint64_t pas_scavenger_max_epoch_delta = 250ll * 1000ll * 1000ll;
  #else
 -uint64_t pas_scavenger_max_epoch_delta = 300ll * 1000ll * 1000ll;
-+uint64_t pas_scavenger_max_epoch_delta = 100ll * 1000ll * 1000ll;
++uint64_t pas_scavenger_max_epoch_delta = 250ll * 1000ll * 1000ll;
  #endif
  #endif
  
  static uint32_t pas_scavenger_tick_count = 0;
  /* Run thread-local-cache decommit once a N. It should be power of two. */
 -#define PAS_THREAD_LOCAL_CACHE_DECOMMIT_PERIOD_COUNT 128 /* Roughly speaking, it runs once per 13 seconds. */
-+#define PAS_THREAD_LOCAL_CACHE_DECOMMIT_PERIOD_COUNT 16 /* ~0.8 seconds instead of ~13 seconds. */
++#define PAS_THREAD_LOCAL_CACHE_DECOMMIT_PERIOD_COUNT 8 /* ~1.6 seconds instead of ~13 seconds. */
  
  #if PAS_OS(DARWIN)
  static _Atomic qos_class_t pas_scavenger_requested_qos_class = QOS_CLASS_USER_INITIATED;

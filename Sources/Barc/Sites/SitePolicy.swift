@@ -51,6 +51,15 @@ final class SitePolicy: NSObject {
         guard !controllers.contains(controller) else { return }
         controllers.add(controller)
         controller.addScriptMessageHandler(self, contentWorld: .page, name: Self.messageName)
+        // Put the default policy script first when attaching to an empty
+        // controller so we avoid an immediate `removeAllUserScripts()` thrash.
+        if controller.userScripts.isEmpty, let initial = policySource(for: nil, spaceIdentity: nil) {
+            controller.addUserScript(WKUserScript(source: initial, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            for script in SiteBehaviourScripts.all {
+                controller.addUserScript(script)
+            }
+            return
+        }
         for script in SiteBehaviourScripts.all {
             controller.addUserScript(script)
         }
@@ -72,8 +81,7 @@ final class SitePolicy: NSObject {
         }
     }
 
-    /// A page is about to load on `url`: give its scripts the site's values.
-    func apply(for url: URL?, to controller: WKUserContentController, spaceIdentity: Space.Identity? = nil) {
+    private func policySource(for url: URL?, spaceIdentity: Space.Identity?) -> String? {
         var policy: [String: Any] = settings.policy(for: url)
         policy["spaceSeed"] = seed(for: spaceIdentity)
         policy["canvasNoise"] = Settings.shared.canvasNoiseEnabled
@@ -85,8 +93,13 @@ final class SitePolicy: NSObject {
         if !Settings.shared.blockHostilePageBehaviour {
             policy["blockHostileBehaviour"] = "off"
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: policy, options: [.sortedKeys]) else { return }
-        let source = Self.policyPrefix + String(decoding: data, as: UTF8.self) + ";"
+        guard let data = try? JSONSerialization.data(withJSONObject: policy, options: [.sortedKeys]) else { return nil }
+        return Self.policyPrefix + String(decoding: data, as: UTF8.self) + ";"
+    }
+
+    /// A page is about to load on `url`: give its scripts the site's values.
+    func apply(for url: URL?, to controller: WKUserContentController, spaceIdentity: Space.Identity? = nil) {
+        guard let source = policySource(for: url, spaceIdentity: spaceIdentity) else { return }
         // WebKit runs document-start scripts in the order they were added, so
         // the policy goes first. The other features that re-add scripts keep
         // the rest in order, so it stays first after they run.

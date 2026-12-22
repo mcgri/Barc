@@ -592,13 +592,24 @@ final class Tab: Identifiable {
 
     func retainHibernationViewport(_ viewport: PageViewport?) { savedHibernationViewport = viewport }
 
+    private var lastRehydrationRevision: Int?
+    private var lastRehydrationURL: URL?
+
     /// Captures live `sessionStorage`, nested scrolls, and non-sensitive form
     /// drafts and offloads them LZ4-compressed to disk (`TabStates/<id>.pagestate`).
     func captureRehydrationState(force: Bool = true) async {
         guard !isPrivate, document == nil, !showsStartPage, let webView = loadedWebView, !isLoading else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if !force && now - lastRehydrationCapture < 45 { return }
+        let currentRevision = PageHibernationGuard.shared.activityRevision(of: webView)
+        if !force {
+            if now - lastRehydrationCapture < 45 { return }
+            // Skip periodic 3,000-node DOM scrapes when the page has neither
+            // navigated nor reported any editing/activity change since last capture.
+            if lastRehydrationURL == webView.url, lastRehydrationRevision == currentRevision { return }
+        }
         lastRehydrationCapture = now
+        lastRehydrationURL = webView.url
+        lastRehydrationRevision = currentRevision
         if let snapshot = await TabRehydrationStore.capture(from: webView) {
             TabRehydrationStore.shared.store(snapshot, forKey: id.uuidString)
         }
@@ -1061,6 +1072,7 @@ final class Tab: Identifiable {
         webView.navigationDelegate = nil
         webView.stopLoading()
         webView.removeFromSuperview()
+        WebViewRetirement.releaseContentController(of: webView)
         loadedWebView = nil
         WebViewRetirement.shared.retire(webView)
         autoReloadTimer?.invalidate()

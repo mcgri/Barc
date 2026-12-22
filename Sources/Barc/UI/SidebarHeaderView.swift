@@ -269,8 +269,7 @@ final class MenuLabelButton: NSView, NSTextFieldDelegate {
     private func refreshIcon() {
         let disclosure = onPress != nil && !isRenaming && (isSectionCollapsed || isHovered)
         let image = disclosure
-            ? NSImage(systemSymbolName: isSectionCollapsed ? "chevron.right" : "chevron.down", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+            ? SymbolImageCache.image(named: isSectionCollapsed ? "chevron.right" : "chevron.down", pointSize: 12, weight: .semibold)
             : restingIcon
         icon.image = image
         icon.contentTintColor = disclosure ? Style.Colors.secondaryText : nil

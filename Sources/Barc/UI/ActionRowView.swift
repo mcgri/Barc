@@ -71,8 +71,7 @@ final class ActionRowView: NSView {
     }
 
     func show(symbolName: String, title: String) {
-        glyph.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-        glyph.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+        glyph.image = SymbolImageCache.image(named: symbolName, pointSize: 15, weight: .regular)
         titleLabel.stringValue = title
         toolTip = title
         setAccessibilityLabel(title)
