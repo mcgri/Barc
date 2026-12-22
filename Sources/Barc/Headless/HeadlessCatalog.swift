@@ -2,11 +2,16 @@ import Foundation
 
 struct HeadlessError: Error {
     let message: String
-    init(_ message: String) { self.message = message }
+    let code: String
+    init(_ message: String, code: String = "ERROR") {
+        self.message = message
+        self.code = code
+    }
 }
 
-/// Read only the saved mapping. Restoring a BrowserSession would also restore
-/// tabs, start background work and eventually overwrite the desktop session.
+/// Read only the saved profile/space mapping. Restoring a BrowserSession would
+/// also restore tabs, start background work and eventually overwrite the
+/// desktop session.
 struct HeadlessCatalog {
     struct Item {
         let id: UUID?
@@ -19,12 +24,60 @@ struct HeadlessCatalog {
         }
     }
 
+    /// Lightweight projection of `session.json` decoding only profile and Space
+    /// metadata (skipping tabs, folders, splits, history, and archives).
+    struct Manifest: Decodable {
+        struct SpaceRecord: Decodable {
+            var id: UUID?
+            var name: String
+            var identity: Space.Identity?
+            var profileID: UUID?
+            var profileName: String?
+            var customProxy: ProxySettings?
+            var userAgent: String?
+        }
+        var spaces: [SpaceRecord]
+        var profiles: [SessionSnapshot.Profile]?
+    }
+
     var profiles: [Item] = []
     var spaces: [Item] = []
     var preferences: [Space.Identity: ProfilePreferences] = [:]
 
+    @MainActor static func load(from fileURL: URL = AppPaths.sessionFile) throws -> HeadlessCatalog {
+        guard let data = try? Data(contentsOf: fileURL) else {
+            throw HeadlessError("No readable Barc session.", code: "NO_SESSION")
+        }
+        do {
+            let manifest = try JSONDecoder().decode(Manifest.self, from: data)
+            return try HeadlessCatalog(manifest: manifest)
+        } catch let error as HeadlessError {
+            throw error
+        } catch {
+            throw HeadlessError("No readable Barc session.", code: "NO_SESSION")
+        }
+    }
+
     @MainActor init(_ snapshot: SessionSnapshot) throws {
-        for profile in snapshot.profiles ?? [] {
+        let manifest = Manifest(
+            spaces: snapshot.spaces.map {
+                Manifest.SpaceRecord(
+                    id: $0.id,
+                    name: $0.name,
+                    identity: $0.identity,
+                    profileID: $0.profileID,
+                    profileName: $0.profileName,
+                    customProxy: $0.customProxy,
+                    userAgent: $0.userAgent
+                )
+            },
+            profiles: snapshot.profiles
+        )
+        try self.init(manifest: manifest)
+    }
+
+    @MainActor init(manifest: Manifest) throws {
+        for profile in manifest.profiles ?? [] {
             let identity: Space.Identity
             switch profile.kind {
             case .standard: identity = .standard
@@ -34,7 +87,7 @@ struct HeadlessCatalog {
             profiles.append(Item(id: profile.id, name: profile.name, identity: identity))
             preferences[identity] = profile.preferences
         }
-        for space in snapshot.spaces {
+        for space in manifest.spaces {
             let identity: Space.Identity
             if let stored = space.identity {
                 guard !stored.isPrivate else { continue }
@@ -57,7 +110,7 @@ struct HeadlessCatalog {
         }
         guard Set(profiles.map(\.id)).count == profiles.count,
               Set(profiles.map(\.identity)).count == profiles.count else {
-            throw HeadlessError("Conflicting profile records. Check profiles in Barc.")
+            throw HeadlessError("Conflicting profile records. Check profiles in Barc.", code: "CONFLICTING_PROFILES")
         }
     }
 
@@ -87,7 +140,7 @@ struct HeadlessCatalog {
                 return $0.name.caseInsensitiveCompare(value) == .orderedSame
             }
             guard matches.count == 1 else {
-                throw HeadlessError("Unknown or ambiguous \(kind). Use an ID from headless list.")
+                throw HeadlessError("Unknown or ambiguous \(kind). Use an ID from headless list.", code: "INVALID_SELECTOR")
             }
             return matches[0]
         }
@@ -95,7 +148,9 @@ struct HeadlessCatalog {
         var rest = args[...]
         while let flag = rest.popFirst() {
             guard ["--space", "--profile"].contains(flag), filters[flag] == nil,
-                  let value = rest.popFirst(), !value.isEmpty else { throw HeadlessError("Invalid selector.") }
+                  let value = rest.popFirst(), !value.isEmpty else {
+                throw HeadlessError("Invalid selector.", code: "INVALID_SELECTOR")
+            }
             filters[flag] = value
         }
         let profile = try filters["--profile"].map { try match($0, in: profiles, kind: "profile") }
@@ -103,7 +158,7 @@ struct HeadlessCatalog {
             try match(value, in: spaces.filter { profile == nil || $0.identity == profile?.identity }, kind: "Space")
         }
         guard let selected = profile ?? profiles.first(where: { $0.identity == space?.identity }) else {
-            throw HeadlessError("Specify --space or --profile. Use headless list for choices.")
+            throw HeadlessError("Specify --space or --profile (or --ephemeral). Use headless list for choices.", code: "INVALID_SELECTOR")
         }
         return (selected, space)
     }

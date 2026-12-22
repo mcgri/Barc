@@ -4,7 +4,9 @@
 # Contents/Resources/barc-cli; link it somewhere on your PATH:
 #   ln -s /Applications/Barc.app/Contents/Resources/barc-cli /usr/local/bin/barc
 #
-#   barc headless spaces | list | --space NAME | --profile NAME
+#   barc headless spaces | list | --schema        inspect Spaces/profiles or JSON schema
+#   barc headless fetch URL [--ephemeral|--profile P|--space S] [--compact|--text|--markdown|--html|--links|--screenshot PATH|--pdf PATH|--wait SEL|--js CODE|--block-media|--raw]
+#   barc headless --ephemeral | --space NAME | --profile NAME [--block-media]  NDJSON session
 #   barc open URL [--space NAME] [--background]   open a page
 #   barc space NAME                               switch to a Space
 #   barc command ID                               run a palette command (e.g. print-page)
