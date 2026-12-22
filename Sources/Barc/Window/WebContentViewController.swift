@@ -41,6 +41,11 @@ final class WebContentViewController: NSViewController {
             guard let self, let tab = self.session.activeSpace.tabs.first(where: { $0.id == id }) else { return }
             self.session.removeFromSplit(tab)
         }
+        container.onToggleOrientation = { [weak self] in
+            guard let self, let split = self.session.activeSplit else { return }
+            let next: SplitLayout.Grid = split.grid == .stacked ? .sideBySide : .stacked
+            self.session.relaySplit(as: next)
+        }
         container.onEqualize = { [weak self] _ in
             self?.session.equalizeSplit()
         }
@@ -215,6 +220,11 @@ final class WebContentViewController: NSViewController {
                 case .tab(let tab) where tab.id != self.session.activeTab?.id:
                     // A background tab's title or sound changed: its cell follows.
                     self.updateTabStrip(rebuild: false)
+                    // If this tab is an unfocused visible pane in the active split,
+                    // refresh the split so failure/recovery overlays stay in sync.
+                    if self.session.activeSplit?.contains(tab.id) == true {
+                        self.showActiveTab()
+                    }
                     return
                 case .activeTab, .spaces, .tabs, .structure:
                     self.updateTabStrip(rebuild: true)

@@ -1970,7 +1970,12 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     private func beginSplit(_ grid: SplitLayout.Grid) {
         commandBar.close()
-        guard let current = session.activeTab, session.activeSplit?.isFull != true else { return }
+        guard let current = session.activeTab else { return }
+        if let active = session.activeSplit, active.grid != grid {
+            session.relaySplit(as: grid)
+            return
+        }
+        guard session.activeSplit?.isFull != true else { return }
         let selected = sidebar.selectedTabs
         if sidebar.hasMultipleSelectedRows { session.splitTabs(selected, grid: grid); return }
         sidebar.hideLibrary()
@@ -2946,8 +2951,15 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         case #selector(selectSpaceByNumber(_:)):
             return session.sidebarSpaces.indices.contains(menuItem.tag - 1)
         case #selector(stopLoading(_:)): return session.activeTab?.isLoading ?? false
-        case #selector(splitSideBySide(_:)), #selector(splitStacked(_:)), #selector(splitGrid(_:)):
-            return session.activeTab != nil && session.activeSplit?.isFull != true
+        case #selector(splitSideBySide(_:)):
+            menuItem.state = session.activeSplit?.grid == .sideBySide ? .on : .off
+            return session.activeTab != nil && (session.activeSplit?.isFull != true || session.activeSplit?.grid != .sideBySide)
+        case #selector(splitStacked(_:)):
+            menuItem.state = session.activeSplit?.grid == .stacked ? .on : .off
+            return session.activeTab != nil && (session.activeSplit?.isFull != true || session.activeSplit?.grid != .stacked)
+        case #selector(splitGrid(_:)):
+            menuItem.state = session.activeSplit?.grid == .grid ? .on : .off
+            return session.activeTab != nil && (session.activeSplit?.isFull != true || session.activeSplit?.grid != .grid)
         case #selector(unsplit(_:)): return session.activeSplit != nil
         case #selector(toggleStickyPane(_:)):
             if let activeTab = session.activeTab, session.isSticky(activeTab.id) {

@@ -2967,8 +2967,42 @@ final class SidebarViewController: NSViewController {
         add("Add Split View",enabled:split.tabs.count<SplitLayout.maximumPanes) { [weak self,weak owner] in
             guard let self,let owner else { return };session.selectSpace(owner);session.selectTab(split.anchor);onChooseSplitPage?()
         }
+        let currentGrid = owner.splits.layout(containing: split.anchor.id)?.grid
+        let arrange = NSMenuItem(title:"Arrange Split View",action:nil,keyEquivalent:"")
+        let arrangeMenu = NSMenu(); arrangeMenu.autoenablesItems = false
+        func addArrange(_ title: String, grid: SplitLayout.Grid, enabled: Bool = true) {
+            let target = SidebarMenuAction { [weak self, weak owner] in
+                DispatchQueue.main.async { [weak self, weak owner] in
+                    guard let self, let owner, session.spaces.contains(where: { $0 === owner }),
+                          owner.splits.identifier(containing: split.anchor.id) == split.id else { return }
+                    session.selectSpace(owner); session.selectTab(split.anchor); session.relaySplit(as: grid)
+                }
+            }
+            let item = NSMenuItem(title: title, action: #selector(SidebarMenuAction.run), keyEquivalent: "")
+            item.target = target; item.representedObject = target
+            item.isEnabled = enabled; item.state = currentGrid == grid ? .on : .off
+            arrangeMenu.addItem(item)
+        }
+        addArrange("Side by Side", grid: .sideBySide)
+        addArrange("Stacked (Top & Bottom)", grid: .stacked)
+        addArrange("Grid", grid: .grid, enabled: split.tabs.count >= 3)
+        arrangeMenu.addItem(.separator())
+        let equalizeTarget = SidebarMenuAction { [weak self, weak owner] in
+            DispatchQueue.main.async { [weak self, weak owner] in
+                guard let self, let owner, session.spaces.contains(where: { $0 === owner }),
+                      owner.splits.identifier(containing: split.anchor.id) == split.id else { return }
+                session.selectSpace(owner); session.selectTab(split.anchor); session.equalizeSplit()
+            }
+        }
+        let equalizeItem = NSMenuItem(title: "Equalize Panes", action: #selector(SidebarMenuAction.run), keyEquivalent: "")
+        equalizeItem.target = equalizeTarget; equalizeItem.representedObject = equalizeTarget
+        arrangeMenu.addItem(equalizeItem)
+        arrange.submenu = arrangeMenu; menu.addItem(arrange)
         add("Separate Tabs") { [weak self,weak owner] in
             guard let self,let owner else { return };session.selectSpace(owner);session.selectTab(split.anchor);session.unsplit()
+        }
+        add("Close Split View", enabled: split.tabs.allSatisfy { !$0.isLocked }) { [weak self] in
+            self?.session.closeTabs(split.tabs)
         }
         add("Duplicate") { [weak self] in _ = self?.session.duplicateTabs(split.tabs) }
         let move = NSMenuItem(title:"Move to",action:nil,keyEquivalent:"");let destinations = NSMenu()
