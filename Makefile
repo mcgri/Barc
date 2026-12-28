@@ -145,6 +145,7 @@ bundle: build rust-core $(ICON)
 	@cp LICENSE NOTICE "$(APP_BUNDLE)/Contents/Resources/"
 	@cp -R LICENSES "$(APP_BUNDLE)/Contents/Resources/"
 	@printf 'APPL????' > "$(APP_BUNDLE)/Contents/PkgInfo"
+	@cp "$(dir $(BIN))barc-control" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
 	@cp "$(BIN)" "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
 	@if [ -f "RustCore/target/release/libbarc_core.dylib" ] && ! echo " $(ARCHS) " | grep -q " x86_64 "; then \
 		cp "RustCore/target/release/libbarc_core.dylib" "$(APP_BUNDLE)/Contents/Frameworks/libbarc_core.dylib"; \
@@ -153,11 +154,10 @@ bundle: build rust-core $(ICON)
 	fi
 ifeq ($(CONFIG),release)
 	@# The symbol table is not needed to run: stripping it halves the binary.
-	@strip -x -S "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
+	@strip -x -S "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
 endif
 	@# In Resources, not MacOS: codesign treats anything in MacOS as nested code
 	@# that must carry its own signature, and a shell script cannot.
-	@cp "$(dir $(BIN))barc-control" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
 	@codesign --force --sign "$(if $(strip $(DEV_ID)),$(DEV_ID),-)" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
 	@cp Tools/barc "$(APP_BUNDLE)/Contents/Resources/barc-cli" && chmod +x "$(APP_BUNDLE)/Contents/Resources/barc-cli"
 ifeq ($(strip $(DEV_ID)),)
@@ -166,6 +166,7 @@ ifeq ($(strip $(DEV_ID)),)
 		&& echo "signed ad-hoc (not distributable)" \
 		|| echo "warning: ad-hoc codesign failed; bundle is unsigned and will not sandbox"
 else
+	@python3 Tools/check-release-paths.py "$(APP_BUNDLE)"
 	@codesign --force --sign "$(DEV_ID)" --identifier "$(BUNDLE_ID)" \
 		--entitlements "$(ENTITLEMENTS)" --options runtime --timestamp \
 		"$(APP_BUNDLE)"

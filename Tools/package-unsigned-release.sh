@@ -31,6 +31,7 @@ fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD)" "$app/Contents/Info.plist"
 codesign --force --sign - --identifier io.github.mcgri.Barc --entitlements Resources/Barc.entitlements "$app"
 codesign --verify --strict --deep "$app"
+python3 Tools/check-release-paths.py "$app"
 lipo "$app/Contents/MacOS/Barc" -verify_arch arm64 x86_64
 
 COPYFILE_DISABLE=1 make pkg BUILD_DIR="$out" INSTALLER_ID= PKG_SUFFIX="-$version-universal"

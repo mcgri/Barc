@@ -29,6 +29,7 @@ fi
 
 echo "Verifying strict deep code signature..."
 codesign --verify --strict --deep "$app"
+python3 Tools/check-release-paths.py "$app"
 
 echo "Building installer package ($stem.pkg)..."
 COPYFILE_DISABLE=1 pkgbuild \
