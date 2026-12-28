@@ -1,6 +1,7 @@
 # Modified for Barc: application identity, branding and fork configuration, 2026-10-23.
 name: Release
 
+# Publish only on version tags. A branch update must never republish installers.
 on:
   push:
     tags:
