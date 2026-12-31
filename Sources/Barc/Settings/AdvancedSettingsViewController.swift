@@ -10,6 +10,9 @@ final class AdvancedSettingsViewController: NSViewController, NSTextFieldDelegat
     private let developMenuCheckbox = NSButton(checkboxWithTitle: "Show Develop menu in menu bar", target: nil, action: nil)
     private let chromeCheckbox = NSButton(checkboxWithTitle: "Allow installation of 3rd-party Chrome extensions", target: nil, action: nil)
     private let firefoxCheckbox = NSButton(checkboxWithTitle: "Allow installation of 3rd-party Firefox extensions", target: nil, action: nil)
+    private let bloodEngineCheckbox = NSButton(checkboxWithTitle: "Enable experimental Blood Browser engine (per-tab)", target: nil, action: nil)
+    private let bloodSignInPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let bloodEngineStatusLabel = NSTextField(wrappingLabelWithString: "")
 
     // DNS over HTTPS
     private let dohPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -60,6 +63,23 @@ final class AdvancedSettingsViewController: NSViewController, NSTextFieldDelegat
         developMenuCheckbox.action = #selector(developMenuChanged)
         form.addRow("", developMenuCheckbox)
         form.addNote("Exposes Web Inspector, JavaScript console, and Inspect Element in the menu bar.")
+
+        if BloodEngineAvailability.isAvailable {
+            form.addSection("Experimental Engine")
+            bloodEngineCheckbox.target = self
+            bloodEngineCheckbox.action = #selector(bloodEngineChanged)
+            form.addRow("", bloodEngineCheckbox)
+            bloodSignInPopup.addItems(withTitles: ["Forget on switch", "Same tab for 15 minutes", "Blood tabs in this profile until quit", "Remember across restarts"])
+            bloodSignInPopup.target = self
+            bloodSignInPopup.action = #selector(retainBloodChanged)
+            form.addRow("Blood sign-ins", bloodSignInPopup)
+            form.addNote("Remember across restarts saves encrypted Blood data on this Mac. Sites can still expire a login or require sign-in on every launch. Clear website data on quit also clears all Blood profiles, including allow-listed sites.")
+            form.addNote("Each engine has its own sign-in and logout. Profile mode shares site data between Blood tabs in each profile. Private tabs always forget on switch. Changing modes or clearing site data ends affected sessions across all sites and returns participating tabs to Start.")
+            bloodEngineStatusLabel.font = Style.Fonts.settingsNote
+            bloodEngineStatusLabel.textColor = Style.Colors.secondaryText
+            form.addNote(bloodEngineStatusLabel)
+            form.addNote("Blood opens public HTTPS sites only. WebKit remains the default and keeps its own passwords, history and extensions.")
+        }
 
         form.addSection("Extensions")
         chromeCheckbox.target = self
@@ -173,6 +193,11 @@ final class AdvancedSettingsViewController: NSViewController, NSTextFieldDelegat
             developMenuCheckbox.isEnabled = true
         }
 
+        if BloodEngineAvailability.isAvailable {
+            bloodEngineCheckbox.state = settings.experimentalBloodEngineEnabled ? .on : .off
+            updateBloodEngineStatus()
+        }
+
         if EnterprisePolicyManager.shared.isBlockAllExtensions {
             chromeCheckbox.state = .off
             chromeCheckbox.isEnabled = false
@@ -235,6 +260,29 @@ final class AdvancedSettingsViewController: NSViewController, NSTextFieldDelegat
 
     @objc private func developMenuChanged() {
         settings.showDevelopMenu = developMenuCheckbox.state == .on
+    }
+
+    @objc private func bloodEngineChanged() {
+        settings.experimentalBloodEngineEnabled = bloodEngineCheckbox.state == .on
+        updateBloodEngineStatus()
+    }
+
+    @objc private func retainBloodChanged() {
+        guard let mode = Settings.BloodSignInMode(rawValue: bloodSignInPopup.indexOfSelectedItem) else { return }
+        settings.bloodSignInMode = mode
+    }
+
+    private func updateBloodEngineStatus() {
+        bloodSignInPopup.selectItem(at: settings.bloodSignInMode.rawValue)
+        bloodSignInPopup.isEnabled = settings.experimentalBloodEngineEnabled
+        let sandboxNote = BloodEngineAvailability.isAppSandboxed
+            ? "App Sandbox inherited"
+            : "sandbox-exec Seatbelt + isolated font cache"
+        if settings.experimentalBloodEngineEnabled {
+            bloodEngineStatusLabel.stringValue = "Ready (\(sandboxNote)). Right-click any tab or open the Page/View menu to switch a tab into Blood mode."
+        } else {
+            bloodEngineStatusLabel.stringValue = "Off (\(sandboxNote)). All tabs stay on WebKit."
+        }
     }
 
     @objc private func chromeChanged() { settings.allowsChromeExtensions = chromeCheckbox.state == .on }

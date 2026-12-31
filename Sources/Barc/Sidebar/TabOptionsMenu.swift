@@ -5,12 +5,15 @@ import AppKit
 enum TabOptionsMenu {
     enum Action {
         case copyLink, icon, rename, mute, customize, split, duplicate, newSpace
+        case toggleBloodEngine, toggleChromiumEngine
         case archive, archiveOther, archiveAbove, archiveBelow, removePin, replacePinnedURL, editPinnedURL
         case move(UUID)
     }
     static func make(retained: Bool, muted: Bool, canMute: Bool, canRemove: Bool, canSplit: Bool, addingSplit: Bool,
                      canReplacePinnedURL: Bool, canCustomize:Bool, owner: Space?, destinations: [Space],
                      canArchiveOther: Bool, canArchiveAbove: Bool, canArchiveBelow: Bool,
+                     usesBloodEngine: Bool = false, canToggleBloodEngine: Bool = false,
+                     usesChromium: Bool = false, canToggleChromium: Bool = false,
                      perform: @escaping (Action) -> Void) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -43,6 +46,12 @@ enum TabOptionsMenu {
         }
         menu.addItem(.separator())
         add(addingSplit ? "Add Split View" : "Open in Split View", .split, enabled: canSplit)
+        if canToggleChromium || usesChromium {
+            add(usesChromium ? "Return to WebKit" : "Switch to Chromium (Experimental)", .toggleChromiumEngine)
+        }
+        if canToggleBloodEngine || usesBloodEngine {
+            add(usesBloodEngine ? "Return to WebKit" : "Switch to Blood Engine (Experimental)", .toggleBloodEngine)
+        }
         add("Duplicate", .duplicate)
         let move = NSMenuItem(title: "Move to", action: nil, keyEquivalent: "")
         let spaces = NSMenu(); spaces.autoenablesItems = false

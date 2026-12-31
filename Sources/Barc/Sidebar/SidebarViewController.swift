@@ -1776,6 +1776,7 @@ final class SidebarViewController: NSViewController {
         // four points further out and running its pill into the sidebar edge.
         cell.isEditingName = tabNameEdit?.tab === tab
         cell.indentation = Style.Metrics.sidebarInset + FolderTree.indent(forDepth: depth)
+        cell.bloodButton.bind(tab)
         cell.configure(rowContent(for: tab))
         cell.onToggleMute = { [weak tab] in
             tab?.toggleMute()
@@ -1787,7 +1788,7 @@ final class SidebarViewController: NSViewController {
         // `tab.url` deliberately, not `displayURL`: the latter follows a typed
         // address before it commits, which would swap one site's icon for
         // another's mid-keystroke.
-        cell.favicon.show(for: tab.url, in: tab.currentWebView, isPrivate: tab.isPrivate, restored: tab.restoredFavicon)
+        cell.favicon.show(for: tab.url, in: tab.currentWebView, isPrivate: tab.isPrivate || tab.usesAlternateEngine, restored: tab.restoredFavicon)
         cell.onClose = { [weak self] in
             guard let self else { return }
             guard !tab.isLocked else { return session.reportCloseRefused(tab) }
@@ -1800,7 +1801,7 @@ final class SidebarViewController: NSViewController {
         TabRowContent(
             title: tab.displayTitle,
             address: tab.note.map { "\(tab.url.absoluteString)\n\($0)" } ?? tab.url.absoluteString,
-            subtitle: SidebarLocalAddress.label(for: tab.url),
+            subtitle: tab.usesChromiumEngine ? "Chromium · Isolated" : tab.usesBloodEngine ? (tab.activeBloodSession?.continuityPolicy.sharesAcrossProfile == true ? "Blood · Profile" : "Blood · Isolated") : SidebarLocalAddress.label(for: tab.url),
             isLoading: tab.isLoading,
             isAsleep: tab.isAsleep,
             isFailed: tab.failure != nil,
@@ -2145,7 +2146,10 @@ final class SidebarViewController: NSViewController {
             canReplacePinnedURL: (tab.pinnedPageURL ?? tab.url) != tab.url,
             canCustomize:customizeHost != nil,
             owner: owner, destinations: session.sidebarSpaces, canArchiveOther: canArchive(.other),
-            canArchiveAbove: canArchive(.above), canArchiveBelow: canArchive(.below)) {
+            canArchiveAbove: canArchive(.above), canArchiveBelow: canArchive(.below),
+            usesBloodEngine: tab.usesBloodEngine,
+            canToggleBloodEngine: BloodEngineAvailability.isEnabled,
+            usesChromium: tab.usesChromiumEngine, canToggleChromium: ChromiumEngine.available) {
             [weak self, weak tab, weak owner, weak anchor] action in
             guard let self, let tab, let owner, session.spaces.contains(where: { $0 === owner }),
                   owner.tabs.contains(where: { $0 === tab }) else { return }
@@ -2163,6 +2167,14 @@ final class SidebarViewController: NSViewController {
                     guard let customizeHost,session.customizablePageHost(for:tab) == customizeHost else { return }
                     onCustomizePage?(tab,customizeHost)
                 case .split: session.selectSpace(owner); splitTab(tab)
+                case .toggleChromiumEngine:
+                    tab.toggleChromiumEngine()
+                case .toggleBloodEngine:
+                    if tab.usesBloodEngine {
+                        tab.switchToWebKitEngine()
+                    } else if BloodEngineAvailability.isEnabled {
+                        tab.switchToBloodEngine()
+                    }
                 case .duplicate: session.selectSpace(owner); session.duplicate(tab)
                 case .move(let id):
                     guard let destination = session.spaces.first(where: { $0.id == id }) else { return }

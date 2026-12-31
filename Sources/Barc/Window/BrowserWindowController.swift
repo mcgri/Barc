@@ -813,6 +813,26 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         openStandaloneItem.target = self
         menu.addItem(openStandaloneItem)
 
+        if ChromiumEngine.available {
+            let item = NSMenuItem(title: "Switch Tab to Chromium (Experimental)",
+                                  action: #selector(toggleChromiumForActiveTab(_:)), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        if BloodEngineAvailability.isEnabled || tab.usesBloodEngine {
+            menu.addItem(.separator())
+            let bloodTitle = tab.usesBloodEngine
+                ? "Return Tab to WebKit"
+                : "Switch Tab to Blood Engine (Experimental)"
+            let bloodItem = NSMenuItem(
+                title: bloodTitle,
+                action: #selector(toggleBloodEngineForActiveTab(_:)),
+                keyEquivalent: ""
+            )
+            bloodItem.target = self
+            menu.addItem(bloodItem)
+        }
+
         menu.addItem(.separator())
 
         let translateItem = NSMenuItem(title: "Translate Page\u{2026}", action: #selector(toggleTranslationPopover(_:)), keyEquivalent: "t")
@@ -1471,7 +1491,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private static func isWebContent(_ responder: NSResponder?) -> Bool {
         var view = responder as? NSView
         while let current = view {
-            if current is WKWebView { return true }
+            if current is WKWebView || current is BloodSurfaceView || current is any WindowEngineView { return true }
             view = current.superview
         }
         return false
@@ -2586,6 +2606,28 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     }
     @objc func reloadPage(_ sender: Any?) { session.activeTab?.reload() }
     @objc func stopLoading(_ sender: Any?) { session.activeTab?.stopLoading() }
+    @objc func toggleChromiumForActiveTab(_ sender: Any?) {
+        session.activeTab?.toggleChromiumEngine()
+    }
+    @objc func toggleBloodEngineForActiveTab(_ sender: Any?) {
+        guard let tab = session.activeTab else { return }
+        if tab.usesBloodEngine {
+            tab.switchToWebKitEngine()
+            session.showToast?(Toast(
+                symbolName: "safari",
+                message: "Returned tab to WebKit",
+                identity: "blood-engine-toggle"
+            ))
+        } else {
+            guard BloodEngineAvailability.isEnabled else { return }
+            tab.switchToBloodEngine()
+            session.showToast?(Toast(
+                symbolName: "exclamationmark.triangle",
+                message: "Switched tab to Experimental Blood Engine (isolated)",
+                identity: "blood-engine-toggle"
+            ))
+        }
+    }
     @objc func performFind(_ sender: Any?) { content.showFind() }
     @objc func promoteGlance(_ sender: Any?) { content.promoteGlance() }
     @objc func closeGlance(_ sender: Any?) { content.closeGlance() }
@@ -2951,6 +2993,21 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         case #selector(selectSpaceByNumber(_:)):
             return session.sidebarSpaces.indices.contains(menuItem.tag - 1)
         case #selector(stopLoading(_:)): return session.activeTab?.isLoading ?? false
+        case #selector(toggleChromiumForActiveTab(_:)):
+            guard let tab = session.activeTab else { return false }
+            menuItem.title = tab.usesChromiumEngine ? "Return Tab to WebKit" : "Switch Tab to Chromium (Experimental)"
+            menuItem.state = tab.usesChromiumEngine ? .on : .off
+            return ChromiumEngine.available
+        case #selector(toggleBloodEngineForActiveTab(_:)):
+            guard let tab = session.activeTab else { return false }
+            if tab.usesBloodEngine {
+                menuItem.title = "Return Tab to WebKit"
+                menuItem.state = .on
+                return true
+            }
+            menuItem.title = "Switch Tab to Blood Engine (Experimental)"
+            menuItem.state = .off
+            return BloodEngineAvailability.isEnabled
         case #selector(splitSideBySide(_:)):
             menuItem.state = session.activeSplit?.grid == .sideBySide ? .on : .off
             return session.activeTab != nil && (session.activeSplit?.isFull != true || session.activeSplit?.grid != .sideBySide)

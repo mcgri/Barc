@@ -11,8 +11,9 @@ def check_bundle(bundle):
     if not (bundle / "Contents/MacOS/Barc").is_file():
         raise SystemExit("Expected a built Barc application")
     # Inspect bytes directly, including NUL-separated strings in Mach-O slices.
+    # WebKit and Chromium reference these macOS system mounts.
     # Never print the matched path to a public build log.
-    pattern = re.compile(rb"/(?:Users|Volumes)/[^/\x00\r\n]{1,255}/")
+    pattern = re.compile(rb'/(?:Users/|Volumes/(?!Preboot/Cryptexes/|Data/private["]|Data/["]))[^/\x00\r\n]{1,255}/')
     failed = False
     for root, _, files in os.walk(bundle, onerror=raise_error):
         for name in files:

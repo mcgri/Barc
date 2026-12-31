@@ -185,27 +185,32 @@ final class SplitPaneView: NSView {
     /// the feature: a pane showing a suspended tab's placeholder while its
     /// neighbour renders would be worse than not splitting at all.
     func adopt(
-        _ webView: WKWebView,
+        _ webView: WKWebView?,
         document: NSView? = nil,
         failure: NavigationFailure? = nil,
         url: URL? = nil,
         onRetry: (() -> Void)? = nil
     ) {
-        if webView !== self.webView || webView.superview !== self {
-            if self.webView !== webView {
-                self.webView?.removeFromSuperview()
-            }
-            self.webView = webView
+        if let webView {
+            if webView !== self.webView || webView.superview !== self {
+                if self.webView !== webView {
+                    self.webView?.removeFromSuperview()
+                }
+                self.webView = webView
 
-            // The native inspector resizes this page and its docked sibling.
-            // Keep frame ownership with WebKit instead of pinning the page
-            // across space which the console is using.
-            webView.translatesAutoresizingMaskIntoConstraints = true
-            webView.autoresizingMask = [.width, .height]
-            webView.frame = bounds
-            addSubview(webView, positioned: .below, relativeTo: toolbarPill)
+                // The native inspector resizes this page and its docked sibling.
+                // Keep frame ownership with WebKit instead of pinning the page
+                // across space which the console is using.
+                webView.translatesAutoresizingMaskIntoConstraints = true
+                webView.autoresizingMask = [.width, .height]
+                webView.frame = bounds
+                addSubview(webView, positioned: .below, relativeTo: toolbarPill)
+            } else {
+                syncWebViewFrameIfNeeded()
+            }
         } else {
-            syncWebViewFrameIfNeeded()
+            self.webView?.removeFromSuperview()
+            self.webView = nil
         }
         if document !== documentView {
             documentView?.removeFromSuperview()

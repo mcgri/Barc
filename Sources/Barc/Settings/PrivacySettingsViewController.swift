@@ -518,6 +518,9 @@ final class WebsiteDataViewController: NSViewController {
         let title = NSTextField(labelWithString: "Website Data")
         title.font = .systemFont(ofSize: 17, weight: .bold)
         let blurb = NSTextField(wrappingLabelWithString: "Every site that has stored something in any of your spaces. Removing a site's data signs you out of it there.")
+        if Settings.shared.retainBloodSession && BloodEngineAvailability.isEnabled {
+            blurb.stringValue += " Removing even one site also ends all remembered Blood sessions in affected profiles and returns those Blood tabs to the start page."
+        }
         blurb.font = .systemFont(ofSize: 12)
         blurb.textColor = .secondaryLabelColor
 

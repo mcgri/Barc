@@ -43,6 +43,7 @@ enum WebsiteData {
     }
 
     static func remove(_ records: [Record]) async {
+        Tab.resetBloodContinuity(for: Set(records.flatMap(\.identities)))
         for record in records {
             for (_, store) in stores(for: record.identities) {
                 let matching = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
@@ -53,6 +54,9 @@ enum WebsiteData {
     }
 
     static func removeAll(types: Set<String> = WKWebsiteDataStore.allWebsiteDataTypes(), for identities: [Space.Identity]) async {
+        if !types.subtracting([WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]).isEmpty {
+            Tab.resetBloodContinuity(for: Set(identities))
+        }
         for (_, store) in stores(for: identities) {
             await store.removeData(ofTypes: types, modifiedSince: .distantPast)
         }
@@ -87,7 +91,12 @@ enum WebsiteData {
     static func clearDataOnQuit(allowlist: [String], for identities: [Space.Identity]) async {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         if allowlist.isEmpty {
-            await removeAll(types: types, for: identities)
+            // AppDelegate has already stopped Blood and erased its profiles.
+            // Avoid the live reset path, which replaces open pages with Start
+            // just before Barc saves the URLs for the next launch.
+            for (_, store) in stores(for: identities) {
+                await store.removeData(ofTypes: types, modifiedSince: .distantPast)
+            }
             return
         }
         for (_, store) in stores(for: identities) {
@@ -103,6 +112,7 @@ enum WebsiteData {
 
     /// Removes website data (cookies, storage, cache, databases) for a specific host from the given spaces.
     static func removeData(forHost host: String, in identities: [Space.Identity]) async {
+        Tab.resetBloodContinuity(for: Set(identities))
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         for (_, store) in stores(for: identities) {
             let records = await store.dataRecords(ofTypes: types)
@@ -115,6 +125,7 @@ enum WebsiteData {
 
     /// Clears all website data (cookies, storage, cache, databases) for a single space identity.
     static func clearSpaceData(for identity: Space.Identity) async {
+        Tab.resetBloodContinuity(for: [identity])
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         let store = WebEnvironment.shared.dataStore(for: identity)
         await store.removeData(ofTypes: types, modifiedSince: .distantPast)

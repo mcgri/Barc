@@ -124,6 +124,7 @@ final class WebEnvironment {
     /// attempt succeeds once it is. So this retries a few times to cover the
     /// gap between releasing our reference and the deallocation landing.
     static func removeStoredData(for identity: Space.Identity) async {
+        Tab.resetBloodContinuity(for: [identity])
         switch identity {
         case .ephemeral:
             return

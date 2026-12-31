@@ -204,6 +204,7 @@ final class TabStripCell: NSView {
     private var pressPoint: NSPoint?
     private var isDragging = false
 
+    let bloodButton = BloodTabButton()
     private let favicon = FaviconImageView()
     private let title = NSTextField(labelWithString: "")
     private let audio = NSImageView()
@@ -222,7 +223,7 @@ final class TabStripCell: NSView {
         layer?.cornerCurve = .continuous
 
         favicon.translatesAutoresizingMaskIntoConstraints = false
-        favicon.show(for: tab.displayURL, in: tab.currentWebView, isPrivate: isPrivate)
+        favicon.show(for: tab.displayURL, in: tab.currentWebView, isPrivate: isPrivate || tab.usesAlternateEngine)
         emoji.font = .systemFont(ofSize: 13)
         emoji.alignment = .center
         emoji.translatesAutoresizingMaskIntoConstraints = false
@@ -240,7 +241,7 @@ final class TabStripCell: NSView {
         close.isHidden = true
         customSymbol.translatesAutoresizingMaskIntoConstraints = false
         customSymbol.contentTintColor = .secondaryLabelColor
-        for view in [favicon, title, audio, close, emoji, customSymbol] { addSubview(view) }
+        for view in [favicon, title, audio, close, emoji, customSymbol, bloodButton] { addSubview(view) }
 
         NSLayoutConstraint.activate([
             favicon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -253,7 +254,9 @@ final class TabStripCell: NSView {
             customSymbol.heightAnchor.constraint(equalToConstant: 16),
             emoji.centerXAnchor.constraint(equalTo: favicon.centerXAnchor),
             emoji.centerYAnchor.constraint(equalTo: favicon.centerYAnchor),
-            title.leadingAnchor.constraint(equalTo: favicon.trailingAnchor, constant: 6),
+            bloodButton.leadingAnchor.constraint(equalTo: favicon.trailingAnchor),
+            bloodButton.centerYAnchor.constraint(equalTo: favicon.centerYAnchor),
+            title.leadingAnchor.constraint(equalTo: bloodButton.trailingAnchor, constant: 6),
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
             title.trailingAnchor.constraint(lessThanOrEqualTo: audio.leadingAnchor, constant: -4),
             audio.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -2),
@@ -272,6 +275,7 @@ final class TabStripCell: NSView {
     }
 
     func refresh() {
+        bloodButton.bind(tab)
         title.stringValue = tab.displayTitle
         emoji.stringValue = tab.emoji ?? ""
         emoji.isHidden = tab.emoji == nil

@@ -6,9 +6,15 @@ import AppKit
 final class AboutSettingsViewController: NSViewController {
     /// The copy, in one place, so it can be edited without touching layout.
     enum Copy {
+        static let bundlesWebKit = Bundle.main.privateFrameworksURL.map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("WebKit.framework/WebKit").path)
+        } ?? false
+        static let engineUpdates = bundlesWebKit
+            ? "Install new Barc releases to update the bundled WebKit engine."
+            : "System WebKit receives updates through macOS."
         static let tagline = "A lightweight native browser for the Mac."
         static let browser = """
-            Barc is a native macOS browser built with Swift, AppKit and the system \
+            Barc is a native macOS browser built with Swift, AppKit and the \
             WebKit engine. Spaces keep separate website identities in one window.
             """
         static let aboutUs = """
@@ -64,7 +70,7 @@ final class AboutSettingsViewController: NSViewController {
         form.addSeparator()
 
         form.addRow("Browser", Self.paragraph(Copy.browser), alignment: .top)
-        form.addRow("Engine", Self.value("WebKit, the system's own, shared with Safari (security patches arrive with macOS updates)"))
+        form.addRow("Engine", Self.value(Copy.bundlesWebKit ? "Custom WebKit (bundled)" : "System WebKit"))
         form.addRow("Built with", Self.value("Swift 6 and AppKit; derived from Kylmora"))
         form.addRow("Website", Self.link("barc.cc", url: AppInfo.website))
         form.addRow("Source code", Self.link("github.com/mcgri/Barc", url: AppInfo.repository))
@@ -111,7 +117,7 @@ final class AboutSettingsViewController: NSViewController {
         downloadButton.bezelStyle = .rounded
         downloadButton.isHidden = true
         form.addRow("", [checkButton, downloadButton])
-        updateStatus.stringValue = "Barc has no automatic update feed yet. Get builds from the project repository. WebKit security patches arrive with macOS updates."
+        updateStatus.stringValue = "Get updates from Barc’s GitHub releases. \(Copy.engineUpdates)"
         form.addNote(updateStatus)
 
         form.addSeparator()

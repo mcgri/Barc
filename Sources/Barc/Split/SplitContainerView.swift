@@ -87,11 +87,12 @@ final class SplitContainerView: NSView {
                 continue
             }
             guard let pane = panes[id], let tab = byID[id] else { continue }
+            tab.restoreBloodIfNeeded()
             tab.markActive()
             pane.adopt(
-                tab.webView(),
+                tab.usesAlternateEngine ? nil : tab.webView(),
                 document: tab.contentOverlay,
-                failure: tab.failure,
+                failure: tab.usesAlternateEngine ? nil : tab.failure,
                 url: tab.displayURL,
                 onRetry: { [weak tab] in tab?.reload() }
             )

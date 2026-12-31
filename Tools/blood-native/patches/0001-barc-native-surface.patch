@@ -1,0 +1,747 @@
+--- a/pkg/app/barc_surface.c	1970-01-01 01:00:00
++++ b/pkg/app/barc_surface.c	2026-12-30 23:31:57
+@@ -0,0 +1,298 @@
++// Native shared-memory raw pixel surface transport for Barc windowed Blood tabs.
++//
++// Maps a host-allocated triple-buffered shared memory file located strictly
++// inside $XDG_CACHE_HOME/surfaces/ (or $HOME/surfaces/), validates magic,
++// version, token, generation, ownership and bounds, closes the file descriptor
++// immediately after mmap so worker descriptor baselines remain unchanged, and
++// publishes raw premultiplied RGBA8 frames with lock-free acquire/release
++// atomics against a host GPU in-flight bitmask.
++
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__APPLE__) || defined(__unix__)
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define BARC_SURFACE_MAGIC      0x3146525553435242ULL /* "BRCSURF1" LE */
++#define BARC_SURFACE_VERSION    1U
++#define BARC_SURFACE_SLOTS      3U
++#define BARC_SURFACE_HEADER_LEN 16384U
++#define BARC_SURFACE_ROW_ALIGN  256U
++#define BARC_SURFACE_MAX_DIM    4096U
++
++typedef struct {
++    uint64_t magic;
++    uint32_t version;
++    uint32_t slot_count;
++    uint64_t token;
++    uint32_t max_width;
++    uint32_t max_height;
++    uint32_t slot_stride;
++    uint32_t pixel_format;
++    uint64_t slot_offset[BARC_SURFACE_SLOTS];
++    uint64_t slot_byte_size;
++    uint64_t slot_seq[BARC_SURFACE_SLOTS];
++    uint32_t slot_width[BARC_SURFACE_SLOTS];
++    uint32_t slot_height[BARC_SURFACE_SLOTS];
++    uint32_t slot_row_bytes[BARC_SURFACE_SLOTS];
++    float    slot_scale[BARC_SURFACE_SLOTS];
++    float    slot_scroll_x[BARC_SURFACE_SLOTS];
++    float    slot_scroll_y[BARC_SURFACE_SLOTS];
++    uint64_t slot_time_ns[BARC_SURFACE_SLOTS];
++    _Atomic uint32_t latest_slot;
++    _Atomic uint32_t in_flight_mask;
++    _Atomic uint64_t published_seq;
++    _Atomic uint64_t frames_dropped;
++    uint64_t generation;
++} BarcSurfaceHeader;
++
++typedef struct {
++    void *base;
++    size_t map_size;
++    uint64_t generation;
++    uint64_t last_seq;
++} BarcSurfaceHandle;
++
++static int path_has_dotdot(const char *path) {
++    const char *p = path;
++    while (*p) {
++        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
++            if (p == path || p[-1] == '/') return 1;
++        }
++        p++;
++    }
++    return 0;
++}
++
++static int path_within_surfaces_root(const char *path, const char *root) {
++    if (!root || root[0] != '/') return 0;
++    size_t rlen = strlen(root);
++    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
++    if (strncmp(path, root, rlen) != 0) return 0;
++    const char *rest = path + rlen;
++    static const char kSub[] = "/surfaces/";
++    size_t slen = sizeof(kSub) - 1;
++    if (strncmp(rest, kSub, slen) != 0) return 0;
++    const char *leaf = rest + slen;
++    if (*leaf == '\0' || strchr(leaf, '/') != NULL) return 0;
++    return 1;
++}
++
++uint32_t barc_surface_supported(void) {
++    return 1U;
++}
++
++void *barc_surface_attach(
++    const uint8_t *path_ptr,
++    size_t path_len,
++    uint64_t token,
++    uint64_t generation
++) {
++    if (!path_ptr || path_len == 0 || path_len >= 1024 || token == 0 || generation == 0) {
++        return NULL;
++    }
++
++    char path_buf[1024];
++    for (size_t i = 0; i < path_len; i++) {
++        if (path_ptr[i] == 0) return NULL;
++        path_buf[i] = (char)path_ptr[i];
++    }
++    path_buf[path_len] = '\0';
++
++    if (path_buf[0] != '/' || path_has_dotdot(path_buf)) {
++        return NULL;
++    }
++
++    const char *xdg_cache = getenv("XDG_CACHE_HOME");
++    const char *home = getenv("HOME");
++    if (!path_within_surfaces_root(path_buf, xdg_cache) &&
++        !path_within_surfaces_root(path_buf, home)) {
++        return NULL;
++    }
++
++    int open_flags = O_RDWR;
++#ifdef O_NOFOLLOW
++    open_flags |= O_NOFOLLOW;
++#endif
++#ifdef O_CLOEXEC
++    open_flags |= O_CLOEXEC;
++#endif
++    int fd = open(path_buf, open_flags);
++    if (fd < 0) return NULL;
++
++    struct stat st;
++    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
++        st.st_size < (off_t)BARC_SURFACE_HEADER_LEN) {
++        close(fd);
++        return NULL;
++    }
++
++    size_t map_size = (size_t)st.st_size;
++    void *base = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (base == MAP_FAILED || base == NULL) {
++        return NULL;
++    }
++
++    const BarcSurfaceHeader *hdr = (const BarcSurfaceHeader *)base;
++    if (hdr->magic != BARC_SURFACE_MAGIC ||
++        hdr->version != BARC_SURFACE_VERSION ||
++        hdr->slot_count != BARC_SURFACE_SLOTS ||
++        hdr->token != token ||
++        hdr->generation != generation ||
++        hdr->max_width == 0 || hdr->max_width > BARC_SURFACE_MAX_DIM ||
++        hdr->max_height == 0 || hdr->max_height > BARC_SURFACE_MAX_DIM ||
++        hdr->pixel_format != 1U ||
++        hdr->slot_stride < (uint64_t)hdr->max_width * 4ULL ||
++        (hdr->slot_stride & (BARC_SURFACE_ROW_ALIGN - 1U)) != 0U) {
++        munmap(base, map_size);
++        return NULL;
++    }
++
++    uint64_t min_slot_bytes = (uint64_t)hdr->slot_stride * (uint64_t)hdr->max_height;
++    if (hdr->slot_byte_size < min_slot_bytes) {
++        munmap(base, map_size);
++        return NULL;
++    }
++
++    for (uint32_t i = 0; i < BARC_SURFACE_SLOTS; i++) {
++        uint64_t off = hdr->slot_offset[i];
++        if (off < BARC_SURFACE_HEADER_LEN ||
++            (off & (BARC_SURFACE_HEADER_LEN - 1U)) != 0ULL ||
++            off > (uint64_t)map_size ||
++            hdr->slot_byte_size > (uint64_t)map_size - off) {
++            munmap(base, map_size);
++            return NULL;
++        }
++    }
++
++    BarcSurfaceHandle *handle = (BarcSurfaceHandle *)malloc(sizeof(BarcSurfaceHandle));
++    if (!handle) {
++        munmap(base, map_size);
++        return NULL;
++    }
++    handle->base = base;
++    handle->map_size = map_size;
++    handle->generation = generation;
++    handle->last_seq = atomic_load_explicit(&((BarcSurfaceHeader *)base)->published_seq, memory_order_relaxed);
++    return handle;
++}
++
++int32_t barc_surface_publish(
++    void *handle_ptr,
++    const uint8_t *px_ptr,
++    size_t px_len,
++    uint32_t width,
++    uint32_t height,
++    float scale,
++    float scroll_x,
++    float scroll_y,
++    uint64_t time_ns,
++    uint64_t *out_info,
++    size_t out_len
++) {
++    if (!handle_ptr || !px_ptr || !out_info || out_len < 4 || width == 0 || height == 0) {
++        return -1;
++    }
++    BarcSurfaceHandle *h = (BarcSurfaceHandle *)handle_ptr;
++    BarcSurfaceHeader *hdr = (BarcSurfaceHeader *)h->base;
++
++    if (width > hdr->max_width || height > hdr->max_height) {
++        return -2;
++    }
++
++    uint64_t src_row_bytes = (uint64_t)width * 4ULL;
++    uint64_t expected_px = src_row_bytes * (uint64_t)height;
++    if ((uint64_t)px_len < expected_px) {
++        return -1;
++    }
++
++    uint32_t dst_row_bytes = (uint32_t)((src_row_bytes + (BARC_SURFACE_ROW_ALIGN - 1ULL)) & ~(uint64_t)(BARC_SURFACE_ROW_ALIGN - 1ULL));
++    if ((uint64_t)dst_row_bytes * (uint64_t)height > hdr->slot_byte_size) {
++        return -2;
++    }
++
++    uint32_t latest = atomic_load_explicit(&hdr->latest_slot, memory_order_relaxed);
++    uint32_t in_flight = atomic_load_explicit(&hdr->in_flight_mask, memory_order_acquire);
++
++    uint32_t chosen = BARC_SURFACE_SLOTS;
++    for (uint32_t s = 0; s < BARC_SURFACE_SLOTS; s++) {
++        if (s != latest && (in_flight & (1U << s)) == 0U) {
++            chosen = s;
++            break;
++        }
++    }
++    if (chosen >= BARC_SURFACE_SLOTS) {
++        atomic_fetch_add_explicit(&hdr->frames_dropped, 1ULL, memory_order_relaxed);
++        return 0;
++    }
++
++    uint8_t *dst = (uint8_t *)h->base + hdr->slot_offset[chosen];
++    if (dst_row_bytes == src_row_bytes) {
++        memcpy(dst, px_ptr, (size_t)expected_px);
++    } else {
++        for (uint32_t y = 0; y < height; y++) {
++            memcpy(dst + (size_t)y * (size_t)dst_row_bytes,
++                   px_ptr + (size_t)y * (size_t)src_row_bytes,
++                   (size_t)src_row_bytes);
++        }
++    }
++
++    uint64_t next_seq = h->last_seq + 1ULL;
++    h->last_seq = next_seq;
++
++    hdr->slot_width[chosen] = width;
++    hdr->slot_height[chosen] = height;
++    hdr->slot_row_bytes[chosen] = dst_row_bytes;
++    hdr->slot_scale[chosen] = scale;
++    hdr->slot_scroll_x[chosen] = scroll_x;
++    hdr->slot_scroll_y[chosen] = scroll_y;
++    hdr->slot_time_ns[chosen] = time_ns;
++    hdr->slot_seq[chosen] = next_seq;
++
++    atomic_store_explicit(&hdr->latest_slot, chosen, memory_order_release);
++    atomic_store_explicit(&hdr->published_seq, next_seq, memory_order_release);
++
++    out_info[0] = (uint64_t)chosen;
++    out_info[1] = next_seq;
++    out_info[2] = (uint64_t)dst_row_bytes;
++    out_info[3] = h->generation;
++    return 1;
++}
++
++void barc_surface_detach(void *handle_ptr) {
++    if (!handle_ptr) return;
++    BarcSurfaceHandle *h = (BarcSurfaceHandle *)handle_ptr;
++    if (h->base && h->map_size > 0) {
++        munmap(h->base, h->map_size);
++    }
++    free(h);
++}
++
++#else
++
++uint32_t barc_surface_supported(void) { return 0U; }
++void *barc_surface_attach(const uint8_t *path_ptr, size_t path_len, uint64_t token, uint64_t generation) {
++    (void)path_ptr; (void)path_len; (void)token; (void)generation;
++    return NULL;
++}
++int32_t barc_surface_publish(
++    void *handle_ptr, const uint8_t *px_ptr, size_t px_len,
++    uint32_t width, uint32_t height, float scale, float scroll_x, float scroll_y,
++    uint64_t time_ns, uint64_t *out_info, size_t out_len
++) {
++    (void)handle_ptr; (void)px_ptr; (void)px_len; (void)width; (void)height;
++    (void)scale; (void)scroll_x; (void)scroll_y; (void)time_ns; (void)out_info; (void)out_len;
++    return -1;
++}
++void barc_surface_detach(void *handle_ptr) { (void)handle_ptr; }
++
++#endif
+--- a/pkg/app/cdp_cli.blood	2026-12-30 11:26:03
++++ b/pkg/app/cdp_cli.blood	2026-12-30 23:31:57
+@@ -74,6 +74,7 @@
+     let automation = false
+     let files = false
+     let no_proxy_server = false
++    let native_surface = false
+     let i: u64 = 0
+     while i < args.len() {
+         let a = args[i].clone()
+@@ -142,6 +143,7 @@
+             "--proxy-bypass-list" => c.page.no_proxy = value
+             "--host-resolver-rules" => c.page.host_rules = value
+             "--ignore-certificate-errors" => c.page.insecure = true
++            "--barc-native-surface" => native_surface = true
+             "--cdp" | "--webdriver" => {}
+             // Of ours a wrong name is a mistake; Chrome's are too many to know.
+             _ => if serve { fail bad("unknown option for serve --cdp: $name") }
+@@ -162,5 +164,7 @@
+     c.addons = !serve && automation && !extensions_disabled && local && c.token == "" && (c.pipe || c.port == 0)
+     c.page.files = c.token == "" || files
+     c.page.private_networks = c.token == "" || private_networks == .Some(true)
++    if native_surface && !c.pipe { fail bad("--barc-native-surface requires --remote-debugging-pipe") }
++    c.page.native_surface = native_surface
+     c
+ }
+--- a/pkg/app/cdp_cycle.blood	2026-12-30 11:26:03
++++ b/pkg/app/cdp_cycle.blood	2026-12-30 23:31:57
+@@ -236,7 +236,7 @@
+ /// Return the ticket only after the page, its popups, workers and heaps
+ /// have been destroyed and both input threads have dropped their handles.
+ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
+-    needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
++    needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native, BarcSurface } {
+     let head: [u8; 4] = [0; 4]
+     if !read_full(mut head) { return 0 }
+     let n = std.bytes.load_u32_le(head, 0).to_u64()
+@@ -312,7 +312,7 @@
+     !baseline.is_empty() && open_descriptors() == baseline
+ }
+ 
+-priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
++priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native, BarcSurface } {
+     worker_limits(0)
+     let line = Line.open() ?? return 1
+     let baseline = open_descriptors()
+@@ -330,7 +330,7 @@
+     sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
+     writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
+     boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
+-    needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
++    needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native, BarcSurface } {
+     let out = writes.sink()
+     // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
+     // page, and the reader thread with it.
+--- a/pkg/app/cdp_front.blood	2026-12-30 11:26:03
++++ b/pkg/app/cdp_front.blood	2026-12-30 23:31:57
+@@ -158,6 +158,8 @@
+     allow_origins: Vec<str> = []
+     /// Trusted local operator setting, parsed only by `serve --cdp`; never from DevTools.
+     memory_limit: u64 = js.PAGE_LIMIT
++    /// Enables Barc's windowed shared-memory pixel surface transport over private pipes only.
++    native_surface: bool = false
+ }
+ 
+ priv struct Front {
+--- a/pkg/app/cdp_launcher.blood	2026-12-30 11:26:03
++++ b/pkg/app/cdp_launcher.blood	2026-12-30 23:31:57
+@@ -59,7 +59,7 @@
+     }
+ }
+ 
+-priv fn page_launcher(name: str) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, Sys, jsjit.Native } {
++priv fn page_launcher(name: str) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.tasks.Tasks, Sys, jsjit.Native, BarcSurface } {
+     worker_limits(0)
+     let front = Sys.parent_pid()
+     if name.len() != 32 || !from_process(0, front) { return 1 }
+--- a/pkg/app/cdp_page.blood	2026-12-30 11:26:03
++++ b/pkg/app/cdp_page.blood	2026-12-30 23:31:57
+@@ -125,6 +125,7 @@
+     /// Console calls and exceptions of the documents there are.
+     past: Vec<Said> = []
+     casts: Vec<Cast> = []
++    surface: NativeSurface = NativeSurface {}
+     /// The worker whose session sent the command that runs, 0 for the page.
+     home: u32 = 0
+     /// It sees the whole page: `PageSess.whole`.
+@@ -286,7 +287,7 @@
+ }
+ 
+ /// Run a page for the front process at descriptor 0 until it goes away.
+-pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
++pub fn cdp_page_main(move seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native, BarcSurface } {
+     let code = page_with_seed(mut seed)
+     seed.close()
+     code
+@@ -324,7 +325,7 @@
+     let _ = page.pump(by)
+ }
+ 
+-priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { std.tasks.Tasks, Replies } {
++priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfig, out: std.sync.Sink<Vec<u8>>, sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, mut line: Line, mut window: web.WindowSeed, move jit: Option<jsjit.Port>) -> (u64, bool) needs { std.tasks.Tasks, Replies, BarcSurface } {
+     if j_str(open,"op") == "install" {
+         if move jit is .Some(port) { port.close() }
+         let handle = move io
+@@ -416,9 +417,10 @@
+             let gone = page.host.window_doc(tabs[k].window) == web.NO_SLOT && !tabs[k].early
+             if gone { tabs[k].tell_front("{\"op\":\"close\"}") }
+             send_reply(mut tabs[k], page.host.tools)
+-            if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
++            if gone { surface_detach(mut tabs[k]); damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+             look = std.num.min(look, next_look(tabs[k], page))
+             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
++            look = std.num.min(look, surface_tick(mut tabs[k], mut page))
+             send_reply(mut tabs[k], page.host.tools)
+             k += 1
+         }
+@@ -481,6 +483,7 @@
+         if page.runtimes[i].terminated || page.runtimes[i].out_of_memory { ticket = 0 }
+     }
+     let by_thread = relayed(page)
++    for k in 0..tabs.len() { surface_detach(mut tabs[k]) }
+     if ticket != 0 { page.return_sheet(mut window) }
+     page.close()
+     (ticket, by_thread)
+@@ -602,7 +605,7 @@
+     any
+ }
+ 
+-priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks } {
++priv fn wire_frame(mut c: Cdp, mut p: web.Page, f: [u8]) needs { std.tasks.Tasks, BarcSurface } {
+     if f.len() < 5 { return }
+     let session = f[1].to_u32() | (f[2].to_u32() << 8) | (f[3].to_u32() << 16) | (f[4].to_u32() << 24)
+     let v = std.json.decode_value_bytes(f[5..], 512) catch { std.json.Bad { .. } => { c.damaged = true; return } }
+@@ -630,6 +633,17 @@
+         if f[0] != web.FRAME_QUEUED { c.answer(session, id, result) }
+         return
+     }
++    if is_surface_method(method) {
++        let result = if v.get_view("params") is .Some(params) {
++            try surface_command(mut c, mut p, session, method, params)
++        } else {
++            try surface_command(mut c, mut p, session, method, .Null)
++        }
++        c.home = 0
++        c.whole = false
++        if f[0] != web.FRAME_QUEUED { c.answer(session, id, result) }
++        return
++    }
+     // A frame that is a target of its own is the page, for its sessions.
+     let window_top = p.top
+     let inner = c.home != 0 && c.frames[c.home].remote && c.frames[c.home].doc < p.host.documents()
+@@ -646,6 +660,11 @@
+     if c.extension_worker && method == "Runtime.enable" {
+         c.emit_to(session,"Inspector.workerScriptLoaded","{}")
+     }
++    if method.starts_with("Input.")
++        || method is "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride" | "Emulation.setVisibleSize" | "Emulation.setEmulatedMedia" | "Emulation.setDefaultBackgroundColorOverride"
++        || method is "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" | "Page.setDocumentContent" {
++        surface_mark_dirty(mut c, true)
++    }
+     p.host.enter(p.top)
+     // Events the command caused come before its answer, as from Chrome.
+     settle_until(mut c, mut p, false)
+@@ -663,7 +682,7 @@
+     }
+ }
+ 
+-priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) {
++priv fn front_says(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) needs { BarcSurface } {
+     match j_str(v, "op") {
+         "desktop" => apply_desktop(mut c,mut p,v)
+         "inspectorInfo" => p.inspector_info(j_str(v,"url"),j_str(v,"title"))
+@@ -702,6 +721,7 @@
+                 c.trace = Trace { events: std.bytes.Bytes.new(), before: Map.new() }
+             }
+             c.casts.retain { x => x.session != session }
++            if c.surface.session == session { surface_detach(mut c) }
+             p.host.platform.observe_storage = c.sess.any({ s => s.storage })
+             c.cover.debug.retain { s => s != session }
+             c.cover.css.retain { s => s != session }
+--- a/pkg/app/cdp_surface.blood	1970-01-01 01:00:00
++++ b/pkg/app/cdp_surface.blood	2026-12-30 23:32:19
+@@ -0,0 +1,237 @@
++/// Native shared-memory pixel surface publishing for windowed Barc Blood tabs.
++///
++/// Activated only when `serve --cdp --remote-debugging-pipe --barc-native-surface`
++/// is used and a client explicitly calls `Blood.attachSurface`. Headless CLI,
++/// HTTP service, WebDriver and standard CDP remain completely untouched.
++namespace app
++
++pub shareable extern service BarcSurface {
++    fn supported() -> u32 = "barc_surface_supported"
++    fn attach(path: [u8], token: u64, generation: u64) -> Option<std.ffi.Ptr<u8>> = "barc_surface_attach"
++    fn publish(handle: std.ffi.Ptr<u8>, px: [u8], w: u32, h: u32, scale: f32, scroll_x: f32, scroll_y: f32, time_ns: u64, mut out_info: [u64]) -> i32 = "barc_surface_publish"
++    fn detach(handle: std.ffi.Ptr<u8>) = "barc_surface_detach"
++}
++
++priv const SURFACE_PROTOCOL_VERSION: u32 = 1
++priv const SURFACE_DEFAULT_GAP_NS: u64 = 16_000_000
++priv const SURFACE_MIN_GAP_NS: u64 = 8_000_000
++priv const SURFACE_MAX_GAP_NS: u64 = 100_000_000
++priv const SURFACE_BUSY_RETRY_NS: u64 = 4_000_000
++
++priv struct NativeSurface {
++    handle: Option<std.ffi.Ptr<u8>> = .None
++    session: u32 = 0
++    generation: u64 = 0
++    visible: bool = false
++    dirty: bool = false
++    waiting_resize: bool = false
++    target_gap_ns: u64 = SURFACE_DEFAULT_GAP_NS
++    next_paint_ns: u64 = 0
++    last_marks: u64 = 0
++    sent: u64 = 0
++    last_width: u32 = 0
++    last_height: u32 = 0
++    last_scale: f32 = 0.0
++}
++
++priv fn is_surface_method(method: str) -> bool {
++    method is "Blood.getNativeSurfaceCapabilities"
++        | "Blood.attachSurface"
++        | "Blood.setSurfaceVisibility"
++        | "Blood.requestSurfaceFrame"
++        | "Blood.detachSurface"
++        | "Blood.getSurfaceStats"
++}
++
++priv fn surface_mark_dirty(mut c: Cdp, immediate: bool = false) {
++    if c.surface.handle.is_none() { return }
++    c.surface.dirty = true
++    if immediate { c.surface.next_paint_ns = 0 }
++}
++
++priv fn surface_detach(mut c: Cdp) needs { BarcSurface } {
++    if move std.mem.replace(mut c.surface.handle, .None) is .Some(h) {
++        BarcSurface.detach(h)
++    }
++    c.surface.session = 0
++    c.surface.generation = 0
++    c.surface.visible = false
++    c.surface.dirty = false
++    c.surface.waiting_resize = false
++    c.surface.next_paint_ns = 0
++    c.surface.last_marks = 0
++}
++
++priv fn surface_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> str needs { BarcSurface } fails { CdpError } {
++    match method {
++        "Blood.getNativeSurfaceCapabilities" => {
++            let enabled = c.config.native_surface && BarcSurface.supported() == 1
++            "{\"enabled\":$enabled,\"protocolVersion\":$SURFACE_PROTOCOL_VERSION,\"variant\":\"barc-window-native\",\"pixelFormat\":\"rgba8Premultiplied\",\"rowAlignment\":256,\"slots\":3,\"transport\":\"sharedMemory\",\"maxDimension\":4096}"
++        }
++        "Blood.attachSurface" => {
++            if !c.config.native_surface { fail cdp_fail("Native surface rendering is disabled; launch with --barc-native-surface over --remote-debugging-pipe") }
++            if BarcSurface.supported() != 1 { fail cdp_fail("Native surface rendering is not supported on this platform") }
++            let path = j_str(v, "path")
++            let token = std.num.parse_u64(j_str(v, "token")) ?? 0
++            let generation = j_num(v, "generation", 0.0).to_u64()
++            if path.is_empty() || token == 0 || generation == 0 {
++                fail cdp_params("Blood.attachSurface requires non-empty path, token and generation")
++            }
++            let visible = j_bool(v, "visible", true)
++            let fps = std.f64.clamp(j_num(v, "targetFps", 60.0), 10.0, 120.0)
++            let gap = std.num.clamp((1_000_000_000.0 / fps).to_u64(), SURFACE_MIN_GAP_NS, SURFACE_MAX_GAP_NS)
++            let .Some(handle) = BarcSurface.attach(path, token, generation) else {
++                fail cdp_fail("Failed to map and validate shared-memory surface")
++            }
++            surface_detach(mut c)
++            c.surface.handle = .Some(handle)
++            c.surface.session = session
++            c.surface.generation = generation
++            c.surface.visible = visible
++            c.surface.dirty = true
++            c.surface.waiting_resize = false
++            c.surface.target_gap_ns = gap
++            c.surface.next_paint_ns = 0
++            c.surface.last_marks = 0
++            let _ = p
++            "{\"attached\":true,\"generation\":$generation,\"protocolVersion\":$SURFACE_PROTOCOL_VERSION,\"visible\":$visible}"
++        }
++        "Blood.setSurfaceVisibility" => {
++            if c.surface.handle.is_none() { return "{\"visible\":false,\"attached\":false}" }
++            let visible = j_bool(v, "visible", false)
++            let was = c.surface.visible
++            c.surface.visible = visible
++            if visible && !was {
++                c.surface.dirty = true
++                c.surface.next_paint_ns = 0
++            }
++            "{\"visible\":$visible,\"attached\":true}"
++        }
++        "Blood.requestSurfaceFrame" => {
++            if c.surface.handle.is_none() { fail cdp_fail("No native surface is attached") }
++            c.surface.dirty = true
++            c.surface.waiting_resize = false
++            if j_bool(v, "force", false) { c.surface.last_marks = 0 }
++            c.surface.next_paint_ns = 0
++            "{\"queued\":true}"
++        }
++        "Blood.detachSurface" => {
++            surface_detach(mut c)
++            "{\"detached\":true}"
++        }
++        "Blood.getSurfaceStats" => {
++            let attached = c.surface.handle.is_some()
++            "{\"attached\":$attached,\"visible\":${c.surface.visible},\"generation\":${c.surface.generation},\"framesPublished\":${c.surface.sent},\"width\":${c.surface.last_width},\"height\":${c.surface.last_height},\"scale\":${num(c.surface.last_scale.to_f64())}}"
++        }
++        _ => fail unknown(method)
++    }
++}
++
++/// Fingerprint of everything that can visually change a committed document.
++/// Returns `(hash, has_continuous_animations)`.
++priv fn surface_marks(mut p: web.Page) -> (u64, bool) {
++    let back = p.host.at
++    let h = std.bytes.Bytes.new()
++    h.push_u32_le(p.host.o.scale.to_bits())
++    h.push_byte(if p.host.o.dark { 1 } else { 0 })
++    h.push_byte(if p.host.o.reduced_motion { 1 } else { 0 })
++    h.push_u32_le(p.host.pictures.items.len().to_u32())
++    h.push_u32_le(p.host.font.files.len().to_u32())
++    h.push_u32_le(p.host.font.reading)
++    h.push_u32_le(p.host.font.wants.len().to_u32())
++    h.push_u64_le(p.host.work.script_ns)
++    h.push_u64_le(p.host.work.layouts)
++    h.push_u64_le(p.host.work.styles)
++    let has_anims = !p.host.cssom.anims.is_empty()
++    for d in 0u32..p.host.documents() {
++        p.host.enter(d)
++        if p.host.view.retired { continue }
++        h.push_u64_le(p.host.doc.version)
++        h.push_u32_le(p.host.view.style_pass.to_u32())
++        h.push_u32_le(p.host.view.scroll.x.to_bits())
++        h.push_u32_le(p.host.view.scroll.y.to_bits())
++        h.push_u32_le(p.host.view.size.w.to_bits())
++        h.push_u32_le(p.host.view.size.h.to_bits())
++        h.push_u32_le(p.host.view.images.len().to_u32())
++        h.push_u32_le(p.host.view.ready_images.len().to_u32())
++        h.push_byte(if p.host.view.layout_dirty { 1 } else { 0 })
++        h.push_byte(if p.host.view.sheets_dirty { 1 } else { 0 })
++        h.push_byte(if p.host.view.selected_range.is_some() { 1 } else { 0 })
++        let focused = p.host.html_api.focused.lookup(d) ?? base.NO_NODE
++        h.push_u32_le(focused.ix)
++    }
++    p.host.enter(back)
++    (std.bytes.load_u64_le(std.hash.blake3(h), 0), has_anims)
++}
++
++/// Engine-driven surface presentation step.
++/// Returns the next monotonic wake deadline in ns, or `std.u64.MAX` when idle or hidden.
++priv fn surface_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, BarcSurface } {
++    let .Some(handle) = c.surface.handle else { return std.u64.MAX }
++    if !c.surface.visible || c.surface.waiting_resize { return std.u64.MAX }
++    if c.frames.is_empty() || !c.frames[0].seen.commit { return std.u64.MAX }
++    let now = std.perf.now_ns()
++    if now < c.surface.next_paint_ns { return c.surface.next_paint_ns }
++
++    let (marks, has_anims) = surface_marks(mut p)
++    if !c.surface.dirty && !has_anims && c.surface.sent > 0 && marks == c.surface.last_marks {
++        return std.u64.MAX
++    }
++
++    p.host.enter(p.top)
++    p.host.ensure_layout()
++    let (size, zoom) = p.host.shown_size()
++    if size.w <= 0.0 || size.h <= 0.0 { return std.u64.MAX }
++
++    let was_scale = p.host.o.scale
++    let eff_scale = was_scale * zoom
++    if zoom != 1.0 && zoom > 0.0 { p.host.o.scale = eff_scale }
++    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
++    let start_ns = std.perf.now_ns()
++    let shot = try screenshot(mut p, clip, c.transparent)
++    p.host.o.scale = was_scale
++
++    let raster.Bitmap { w, h, px } = match move shot {
++        .Ok(m) => move m
++        .Err(_) => {
++            c.surface.dirty = false
++            c.surface.next_paint_ns = std.perf.now_ns() + c.surface.target_gap_ns
++            return if has_anims { c.surface.next_paint_ns } else { std.u64.MAX }
++        }
++    }
++
++    let out_info: [u64; 4] = [0; 4]
++    let status = BarcSurface.publish(handle, px, w, h, eff_scale, clip.x, clip.y, start_ns, mut out_info)
++    let after_ns = std.perf.now_ns()
++
++    if status == 1 {
++        c.surface.dirty = false
++        c.surface.last_marks = marks
++        c.surface.sent += 1
++        c.surface.last_width = w
++        c.surface.last_height = h
++        c.surface.last_scale = eff_scale
++        let paint_ns = after_ns - start_ns
++        let gap = std.num.max(c.surface.target_gap_ns, paint_ns + paint_ns / 2)
++        c.surface.next_paint_ns = after_ns + gap
++        let at = p.host.io.now_ms() / 1000.0
++        let payload = "{\"generation\":${out_info[3]},\"slot\":${out_info[0]},\"seq\":${out_info[1]},\"width\":$w,\"height\":$h,\"rowBytes\":${out_info[2]},\"scale\":${num(eff_scale.to_f64())},\"scrollX\":${num(clip.x.to_f64())},\"scrollY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
++        c.emit_to(c.surface.session, "Blood.surfaceFrame", payload)
++        return if has_anims { c.surface.next_paint_ns } else { std.u64.MAX }
++    }
++    if status == 0 {
++        // All non-latest slots are currently GPU-in-flight; back off briefly.
++        c.surface.dirty = true
++        c.surface.next_paint_ns = after_ns + SURFACE_BUSY_RETRY_NS
++        return c.surface.next_paint_ns
++    }
++    if status == -2 {
++        // Surface backing store is smaller than the current rendered frame; request reallocation.
++        c.surface.waiting_resize = true
++        let payload = "{\"generation\":${c.surface.generation},\"requiredWidth\":$w,\"requiredHeight\":$h,\"scale\":${num(eff_scale.to_f64())}}"
++        c.emit_to(c.surface.session, "Blood.surfaceNeedsResize", payload)
++        return std.u64.MAX
++    }
++    c.surface.dirty = false
++    std.u64.MAX
++}
+--- a/pkg/app/main.blood	2026-12-30 11:26:03
++++ b/pkg/app/main.blood	2026-12-30 23:31:57
+@@ -4,7 +4,7 @@
+ 
+ pub fn main() -> u8 {
+     let entered = std.perf.now_ns()
+-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Sys, jsjit.Native } {
++    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Sys, jsjit.Native, BarcSurface } {
+         let args = std.os.args()
+         if std.os.target() is .Windows && args.len() == 2 && args[0] == "__windows_root" {
+             let der = std.enc.base64_decode_vec(args[1], .Standard) ?? return 2
+--- a/pkg/app/package.blood	2026-12-30 11:26:03
++++ b/pkg/app/package.blood	2026-12-30 23:31:57
+@@ -4,7 +4,10 @@
+     version: "0.1.1"
+     entry: "app.main"
+     // The service starts and limits its page processes with system calls `std.sys` doesn't wrap.
+-    ffi: Ffi { symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt"] }
++    ffi: Ffi {
++        symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt", "barc_surface_supported", "barc_surface_attach", "barc_surface_publish", "barc_surface_detach"]
++        common: Link { c_sources: ["barc_surface.c"] }
++    }
+     deps: [
+         Dep { name: "jsjit", allow_ffi: true }
+         Dep { name: "webgl" }, Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "engine" }, Dep { name: "net" }

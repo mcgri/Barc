@@ -25,7 +25,7 @@ enum BarcApp {
             app.run()
             return
         }
-        let app = NSApplication.shared
+        let app = ChromiumEngine.nativeAvailable ? ChromiumApplication.shared : NSApplication.shared
         LaunchWarmup.start()
         let delegate = AppDelegate()
         app.delegate = delegate

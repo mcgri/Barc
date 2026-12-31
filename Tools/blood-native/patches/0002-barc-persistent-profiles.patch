@@ -1,0 +1,1258 @@
+--- /dev/null
++++ b/pkg/app/barc_profile.c
+@@ -0,0 +1,475 @@
++// Encrypted-at-rest native profile storage for Barc's windowed Blood helper.
++//
++// Strictly gated to explicit `--barc-native-surface --remote-debugging-pipe`
++// front processes when `BARC_BLOOD_PROFILE_DIR` points to an existing 0700
++// directory owned by the current UID.
++//
++// Security properties:
++// - Uses directory-FD relative syscalls (`openat`, `fstatat`, `renameat`, `unlinkat`)
++//   with `O_NOFOLLOW | O_CLOEXEC` to eliminate symlink/TOCTOU hazards and ensure
++//   page worker subprocesses never inherit the profile directory FD.
++// - Never writes plaintext to disk (not even in temporary files); AES-256-GCM
++//   sealing happens strictly in memory via Swift CryptoKit (`barc_profile_crypto.swift`),
++//   binding the 8-byte format header and 64-hex profile key as AAD.
++// - Optional one-shot `BARC_BLOOD_PROFILE_KEY_FD` delivers a parent-managed
++//   Keychain 32-byte key over an anonymous pipe without exposing `~/Library/Keychains`
++//   to the Seatbelt sandbox; closed immediately on startup before any worker spawns.
++// - Fails closed with zero plaintext or insecure fallback.
++
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__APPLE__)
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define BARC_PROFILE_MAGIC        "BARCPRF1"
++#define BARC_PROFILE_MAGIC_LEN    8U
++#define BARC_PROFILE_KEY_LEN      64U
++#define BARC_PROFILE_AAD_LEN      (BARC_PROFILE_MAGIC_LEN + BARC_PROFILE_KEY_LEN)
++#define BARC_PROFILE_MAX_PLAIN    16777216U
++#define BARC_PROFILE_GCM_OVERHEAD 28U /* 12-byte nonce + 16-byte tag */
++#define BARC_PROFILE_MIN_FILE     (BARC_PROFILE_MAGIC_LEN + BARC_PROFILE_GCM_OVERHEAD)
++#define BARC_PROFILE_MAX_FILE     (BARC_PROFILE_MAGIC_LEN + BARC_PROFILE_MAX_PLAIN + BARC_PROFILE_GCM_OVERHEAD)
++
++extern int32_t barc_crypto_set_key(const uint8_t *key_ptr, size_t key_len);
++extern void barc_crypto_mark_key_rejected(void);
++extern int32_t barc_crypto_ensure_key(void);
++extern int32_t barc_crypto_seal(
++    const uint8_t *aad_ptr, size_t aad_len,
++    const uint8_t *plain_ptr, size_t plain_len,
++    uint8_t **out_ptr, size_t *out_len
++);
++extern int32_t barc_crypto_open(
++    const uint8_t *aad_ptr, size_t aad_len,
++    const uint8_t *ct_ptr, size_t ct_len,
++    uint8_t **out_ptr, size_t *out_len
++);
++extern void barc_crypto_shutdown(void);
++
++typedef struct {
++    uint8_t *data;
++    size_t len;
++} BarcProfileReadBuf;
++
++static int g_profile_dir_fd = -1;
++static int g_profile_ready = 0;
++
++static void secure_zero(void *ptr, size_t len) {
++    if (ptr && len > 0) {
++        (void)memset_s(ptr, len, 0, len);
++    }
++}
++
++static int path_has_dotdot(const char *path) {
++    const char *p = path;
++    while (*p) {
++        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) {
++            if (p == path || p[-1] == '/') return 1;
++        }
++        p++;
++    }
++    return 0;
++}
++
++static int is_valid_profile_key(const uint8_t *key_ptr, size_t key_len) {
++    if (!key_ptr || key_len != BARC_PROFILE_KEY_LEN) return 0;
++    for (size_t i = 0; i < BARC_PROFILE_KEY_LEN; i++) {
++        uint8_t c = key_ptr[i];
++        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++static void build_filename(const uint8_t *key_ptr, char out[80]) {
++    memcpy(out, key_ptr, BARC_PROFILE_KEY_LEN);
++    memcpy(out + BARC_PROFILE_KEY_LEN, ".barcprofile", 13); /* includes NUL */
++}
++
++static void build_aad(const uint8_t *key_ptr, uint8_t aad[BARC_PROFILE_AAD_LEN]) {
++    memcpy(aad, BARC_PROFILE_MAGIC, BARC_PROFILE_MAGIC_LEN);
++    memcpy(aad + BARC_PROFILE_MAGIC_LEN, key_ptr, BARC_PROFILE_KEY_LEN);
++}
++
++static int parse_key_fd(const char *text, int *out_fd) {
++    if (!text || text[0] == '\0') return 0;
++    long val = 0;
++    for (const char *p = text; *p; p++) {
++        if (*p < '0' || *p > '9') return -1;
++        val = val * 10 + (*p - '0');
++        if (val > 65535) return -1;
++    }
++    if (val < 5) return -1;
++    *out_fd = (int)val;
++    return 1;
++}
++
++static void close_env_key_fd_if_any(void) {
++    const char *env = getenv("BARC_BLOOD_PROFILE_KEY_FD");
++    int fd = -1;
++    if (parse_key_fd(env, &fd) == 1 && fd >= 5) {
++        close(fd);
++    }
++}
++
++static int read_all_fd(int fd, uint8_t *buf, size_t max_len, size_t *out_read) {
++    size_t total = 0;
++    while (total < max_len) {
++        ssize_t n = read(fd, buf + total, max_len - total);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) break;
++        total += (size_t)n;
++    }
++    *out_read = total;
++    return 0;
++}
++
++static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = write(fd, buf + off, len - off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (n == 0) return -1;
++        off += (size_t)n;
++    }
++    return 0;
++}
++
++void barc_profile_shutdown(void) {
++    if (g_profile_dir_fd >= 0) {
++        close(g_profile_dir_fd);
++        g_profile_dir_fd = -1;
++    }
++    g_profile_ready = 0;
++    barc_crypto_shutdown();
++}
++
++int32_t barc_profile_init(void) {
++    barc_profile_shutdown();
++
++    const char *dir = getenv("BARC_BLOOD_PROFILE_DIR");
++    if (!dir || dir[0] == '\0') {
++        close_env_key_fd_if_any();
++        return 0; /* Disabled / unconfigured */
++    }
++
++    size_t dlen = strlen(dir);
++    if (dlen >= PATH_MAX || dir[0] != '/' || path_has_dotdot(dir)) {
++        close_env_key_fd_if_any();
++        return -2;
++    }
++
++    int dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (dir_fd < 0) {
++        close_env_key_fd_if_any();
++        return -3;
++    }
++
++    struct stat st;
++    if (fstat(dir_fd, &st) != 0 ||
++        !S_ISDIR(st.st_mode) ||
++        st.st_uid != getuid() ||
++        (st.st_mode & 0777) != 0700) {
++        close(dir_fd);
++        close_env_key_fd_if_any();
++        return -4;
++    }
++
++    const char *key_fd_env = getenv("BARC_BLOOD_PROFILE_KEY_FD");
++    if (key_fd_env && key_fd_env[0] != '\0') {
++        int key_fd = -1;
++        if (parse_key_fd(key_fd_env, &key_fd) != 1) {
++            barc_crypto_mark_key_rejected();
++            close(dir_fd);
++            return -5;
++        }
++        uint8_t key_buf[33];
++        size_t got = 0;
++        int rrc = read_all_fd(key_fd, key_buf, sizeof(key_buf), &got);
++        close(key_fd);
++        if (rrc != 0 || got != 32) {
++            secure_zero(key_buf, sizeof(key_buf));
++            barc_crypto_mark_key_rejected();
++            close(dir_fd);
++            return -6;
++        }
++        int krc = barc_crypto_set_key(key_buf, 32);
++        secure_zero(key_buf, sizeof(key_buf));
++        if (krc != 0) {
++            close(dir_fd);
++            return -7;
++        }
++    }
++
++    g_profile_dir_fd = dir_fd;
++    g_profile_ready = 1;
++    return 1;
++}
++
++int32_t barc_profile_ensure_key(void) {
++    if (!g_profile_ready || g_profile_dir_fd < 0) {
++        return -1;
++    }
++    return barc_crypto_ensure_key();
++}
++
++void *barc_profile_open_read(
++    const uint8_t *key_ptr,
++    size_t key_len,
++    uint64_t *out_info,
++    size_t out_len
++) {
++    if (!out_info || out_len < 2) return NULL;
++    out_info[0] = 99ULL;
++    out_info[1] = 0ULL;
++
++    if (!g_profile_ready || g_profile_dir_fd < 0 || !is_valid_profile_key(key_ptr, key_len)) {
++        out_info[0] = 10ULL;
++        return NULL;
++    }
++
++    /* Always verify encryption key availability, even if the file does not exist yet. */
++    if (barc_crypto_ensure_key() != 0) {
++        out_info[0] = 2ULL;
++        return NULL;
++    }
++
++    char filename[80];
++    build_filename(key_ptr, filename);
++
++    int fd = openat(g_profile_dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++    if (fd < 0) {
++        if (errno == ENOENT) {
++            out_info[0] = 1ULL; /* Not found -> fresh empty profile */
++            out_info[1] = 0ULL;
++            return NULL;
++        }
++        out_info[0] = 3ULL;
++        return NULL;
++    }
++
++    struct stat st;
++    if (fstat(fd, &st) != 0 ||
++        !S_ISREG(st.st_mode) ||
++        st.st_uid != getuid() ||
++        (st.st_mode & 0777) != 0600 ||
++        st.st_size < (off_t)BARC_PROFILE_MIN_FILE ||
++        st.st_size > (off_t)BARC_PROFILE_MAX_FILE) {
++        close(fd);
++        out_info[0] = 4ULL;
++        return NULL;
++    }
++
++    size_t expected = (size_t)st.st_size;
++    uint8_t *file_buf = (uint8_t *)malloc(expected + 1);
++    if (!file_buf) {
++        close(fd);
++        out_info[0] = 5ULL;
++        return NULL;
++    }
++
++    size_t got = 0;
++    int rrc = read_all_fd(fd, file_buf, expected + 1, &got);
++    close(fd);
++    if (rrc != 0 || got != expected) {
++        free(file_buf);
++        out_info[0] = 6ULL;
++        return NULL;
++    }
++
++    if (memcmp(file_buf, BARC_PROFILE_MAGIC, BARC_PROFILE_MAGIC_LEN) != 0) {
++        free(file_buf);
++        out_info[0] = 7ULL;
++        return NULL;
++    }
++
++    uint8_t aad[BARC_PROFILE_AAD_LEN];
++    build_aad(key_ptr, aad);
++
++    uint8_t *plain_ptr = NULL;
++    size_t plain_len = 0;
++    int orc = barc_crypto_open(
++        aad, sizeof(aad),
++        file_buf + BARC_PROFILE_MAGIC_LEN, expected - BARC_PROFILE_MAGIC_LEN,
++        &plain_ptr, &plain_len
++    );
++    free(file_buf);
++    if (orc != 0 || !plain_ptr || plain_len > BARC_PROFILE_MAX_PLAIN) {
++        if (plain_ptr) {
++            secure_zero(plain_ptr, plain_len);
++            free(plain_ptr);
++        }
++        out_info[0] = 8ULL;
++        return NULL;
++    }
++
++    BarcProfileReadBuf *handle = (BarcProfileReadBuf *)malloc(sizeof(BarcProfileReadBuf));
++    if (!handle) {
++        secure_zero(plain_ptr, plain_len);
++        free(plain_ptr);
++        out_info[0] = 9ULL;
++        return NULL;
++    }
++    handle->data = plain_ptr;
++    handle->len = plain_len;
++    out_info[0] = 0ULL;
++    out_info[1] = (uint64_t)plain_len;
++    return handle;
++}
++
++int32_t barc_profile_copy_and_free(void *handle_ptr, uint8_t *dst_ptr, size_t dst_len) {
++    if (!handle_ptr) return -1;
++    BarcProfileReadBuf *h = (BarcProfileReadBuf *)handle_ptr;
++    int32_t rc = 0;
++    if (dst_len != h->len) {
++        rc = -2;
++    } else if (h->len > 0) {
++        if (!dst_ptr) {
++            rc = -3;
++        } else {
++            memcpy(dst_ptr, h->data, h->len);
++        }
++    }
++    if (h->data) {
++        secure_zero(h->data, h->len);
++        free(h->data);
++    }
++    free(h);
++    return rc;
++}
++
++int32_t barc_profile_save(
++    const uint8_t *key_ptr,
++    size_t key_len,
++    const uint8_t *data_ptr,
++    size_t data_len
++) {
++    if (!g_profile_ready || g_profile_dir_fd < 0 || !is_valid_profile_key(key_ptr, key_len)) {
++        return -1;
++    }
++    if (data_len > BARC_PROFILE_MAX_PLAIN || (data_len > 0 && !data_ptr)) {
++        return -2;
++    }
++
++    uint8_t aad[BARC_PROFILE_AAD_LEN];
++    build_aad(key_ptr, aad);
++
++    uint8_t *ct_ptr = NULL;
++    size_t ct_len = 0;
++    int src = barc_crypto_seal(aad, sizeof(aad), data_ptr, data_len, &ct_ptr, &ct_len);
++    if (src != 0 || !ct_ptr || ct_len < BARC_PROFILE_GCM_OVERHEAD) {
++        free(ct_ptr);
++        return -10;
++    }
++
++    uint64_t rand_tag = 0;
++    arc4random_buf(&rand_tag, sizeof(rand_tag));
++    char tmp_name[96];
++    int tlen = snprintf(
++        tmp_name, sizeof(tmp_name),
++        ".tmp-%.16s-%ld-%016llx.barcprofile",
++        (const char *)key_ptr, (long)getpid(), (unsigned long long)rand_tag
++    );
++    if (tlen <= 0 || (size_t)tlen >= sizeof(tmp_name)) {
++        free(ct_ptr);
++        return -11;
++    }
++
++    int tmp_fd = openat(g_profile_dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (tmp_fd < 0) {
++        free(ct_ptr);
++        return -12;
++    }
++
++    int ok = 1;
++    if (fchmod(tmp_fd, 0600) != 0) ok = 0;
++    if (ok && write_all_fd(tmp_fd, (const uint8_t *)BARC_PROFILE_MAGIC, BARC_PROFILE_MAGIC_LEN) != 0) ok = 0;
++    if (ok && write_all_fd(tmp_fd, ct_ptr, ct_len) != 0) ok = 0;
++    free(ct_ptr);
++    if (ok && fsync(tmp_fd) != 0) ok = 0;
++    if (close(tmp_fd) != 0) ok = 0;
++
++    if (!ok) {
++        unlinkat(g_profile_dir_fd, tmp_name, 0);
++        return -13;
++    }
++
++    char final_name[80];
++    build_filename(key_ptr, final_name);
++
++    struct stat st;
++    if (fstatat(g_profile_dir_fd, final_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
++        if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0600) {
++            unlinkat(g_profile_dir_fd, tmp_name, 0);
++            return -14;
++        }
++    } else if (errno != ENOENT) {
++        unlinkat(g_profile_dir_fd, tmp_name, 0);
++        return -15;
++    }
++
++    if (renameat(g_profile_dir_fd, tmp_name, g_profile_dir_fd, final_name) != 0) {
++        unlinkat(g_profile_dir_fd, tmp_name, 0);
++        return -16;
++    }
++
++    (void)fsync(g_profile_dir_fd);
++    return 0;
++}
++
++int32_t barc_profile_delete(const uint8_t *key_ptr, size_t key_len) {
++    if (!g_profile_ready || g_profile_dir_fd < 0 || !is_valid_profile_key(key_ptr, key_len)) {
++        return -1;
++    }
++
++    char filename[80];
++    build_filename(key_ptr, filename);
++
++    if (unlinkat(g_profile_dir_fd, filename, 0) != 0) {
++        if (errno == ENOENT) {
++            return 0;
++        }
++        return -20;
++    }
++    (void)fsync(g_profile_dir_fd);
++    return 0;
++}
++
++#else
++
++void barc_profile_shutdown(void) {}
++int32_t barc_profile_init(void) { return -1; }
++int32_t barc_profile_ensure_key(void) { return -1; }
++void *barc_profile_open_read(const uint8_t *key_ptr, size_t key_len, uint64_t *out_info, size_t out_len) {
++    (void)key_ptr; (void)key_len;
++    if (out_info && out_len >= 2) { out_info[0] = 99ULL; out_info[1] = 0ULL; }
++    return NULL;
++}
++int32_t barc_profile_copy_and_free(void *handle_ptr, uint8_t *dst_ptr, size_t dst_len) {
++    (void)handle_ptr; (void)dst_ptr; (void)dst_len;
++    return -1;
++}
++int32_t barc_profile_save(const uint8_t *key_ptr, size_t key_len, const uint8_t *data_ptr, size_t data_len) {
++    (void)key_ptr; (void)key_len; (void)data_ptr; (void)data_len;
++    return -1;
++}
++int32_t barc_profile_delete(const uint8_t *key_ptr, size_t key_len) {
++    (void)key_ptr; (void)key_len;
++    return -1;
++}
++
++#endif
+--- /dev/null
++++ b/pkg/app/barc_profile_crypto.swift
+@@ -0,0 +1,250 @@
++// Apple CryptoKit AES-256-GCM + macOS Keychain wrapper for Barc persistent Blood profiles.
++//
++// Exports a minimal C ABI consumed by `barc_profile.c` in the Blood front process only.
++// Never falls back to plaintext or derived keys: if neither an explicit parent-supplied
++// 32-byte key nor macOS Keychain yields a valid 256-bit key, every operation fails closed.
++
++import CryptoKit
++import Darwin
++import Foundation
++import Security
++
++private let kKeychainService = "io.github.mcgri.Barc.blood-native-profiles"
++private let kKeychainAccount = "profile-store-v1"
++private let kKeychainLabel = "Barc Blood native profile store"
++
++private final class BarcProfileKeyState: @unchecked Sendable {
++    let lock = NSLock()
++    var key: SymmetricKey?
++    var keyRejected: Bool = false
++}
++
++private let gState = BarcProfileKeyState()
++
++private func isAllZero(_ ptr: UnsafePointer<UInt8>, count: Int) -> Bool {
++    var acc: UInt8 = 0
++    for i in 0..<count {
++        acc |= ptr[i]
++    }
++    return acc == 0
++}
++
++private func isAllZero(_ data: Data) -> Bool {
++    var acc: UInt8 = 0
++    for byte in data {
++        acc |= byte
++    }
++    return acc == 0
++}
++
++private func wipeData(_ data: inout Data) {
++    let count = data.count
++    guard count > 0 else { return }
++    data.withUnsafeMutableBytes { buf in
++        if let base = buf.baseAddress {
++            _ = memset_s(base, count, 0, count)
++        }
++    }
++}
++
++private func keychainBaseQuery() -> [String: Any] {
++    [
++        kSecClass as String: kSecClassGenericPassword,
++        kSecAttrService as String: kKeychainService,
++        kSecAttrAccount as String: kKeychainAccount,
++        kSecAttrSynchronizable as String: false,
++    ]
++}
++
++private func keychainReadKey() -> (OSStatus, SymmetricKey?) {
++    var query = keychainBaseQuery()
++    query[kSecReturnData as String] = true
++    query[kSecMatchLimit as String] = kSecMatchLimitOne
++    var result: AnyObject?
++    let status = SecItemCopyMatching(query as CFDictionary, &result)
++    guard status == errSecSuccess, var data = result as? Data else {
++        return (status, nil)
++    }
++    defer { wipeData(&data) }
++    guard data.count == 32, !isAllZero(data) else {
++        return (errSecDecode, nil)
++    }
++    return (errSecSuccess, SymmetricKey(data: data))
++}
++
++private func resolveOrCreateKeyLocked() -> (Int32, SymmetricKey?) {
++    if let existing = gState.key {
++        return (0, existing)
++    }
++    if gState.keyRejected {
++        return (-10, nil)
++    }
++
++    let (readStatus, found) = keychainReadKey()
++    if readStatus == errSecSuccess, let key = found {
++        gState.key = key
++        return (0, key)
++    }
++    if readStatus != errSecItemNotFound {
++        return (-21, nil)
++    }
++
++    let fresh = SymmetricKey(size: .bits256)
++    var raw = fresh.withUnsafeBytes { Data($0) }
++    defer { wipeData(&raw) }
++
++    var addQuery = keychainBaseQuery()
++    addQuery[kSecAttrLabel as String] = kKeychainLabel
++    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++    addQuery[kSecValueData as String] = raw
++
++    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
++    if addStatus == errSecSuccess {
++        gState.key = fresh
++        return (0, fresh)
++    }
++    if addStatus == errSecDuplicateItem {
++        let (retryStatus, retryKey) = keychainReadKey()
++        if retryStatus == errSecSuccess, let key = retryKey {
++            gState.key = key
++            return (0, key)
++        }
++    }
++    return (-20, nil)
++}
++
++@_cdecl("barc_crypto_set_key")
++public func barcCryptoSetKey(_ keyPtr: UnsafePointer<UInt8>?, _ keyLen: Int) -> Int32 {
++    gState.lock.lock()
++    defer { gState.lock.unlock() }
++
++    guard let keyPtr, keyLen == 32 else {
++        gState.key = nil
++        gState.keyRejected = true
++        return -1
++    }
++    if isAllZero(keyPtr, count: 32) {
++        gState.key = nil
++        gState.keyRejected = true
++        return -2
++    }
++    let raw = UnsafeRawBufferPointer(start: keyPtr, count: 32)
++    gState.key = SymmetricKey(data: raw)
++    gState.keyRejected = false
++    return 0
++}
++
++@_cdecl("barc_crypto_mark_key_rejected")
++public func barcCryptoMarkKeyRejected() {
++    gState.lock.lock()
++    defer { gState.lock.unlock() }
++    gState.key = nil
++    gState.keyRejected = true
++}
++
++@_cdecl("barc_crypto_ensure_key")
++public func barcCryptoEnsureKey() -> Int32 {
++    gState.lock.lock()
++    defer { gState.lock.unlock() }
++    let (rc, _) = resolveOrCreateKeyLocked()
++    return rc
++}
++
++@_cdecl("barc_crypto_seal")
++public func barcCryptoSeal(
++    _ aadPtr: UnsafePointer<UInt8>?,
++    _ aadLen: Int,
++    _ plainPtr: UnsafePointer<UInt8>?,
++    _ plainLen: Int,
++    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
++    _ outLen: UnsafeMutablePointer<Int>?
++) -> Int32 {
++    guard let aadPtr, aadLen > 0, let outPtr, let outLen, plainLen >= 0 else {
++        return -1
++    }
++    if plainLen > 0 && plainPtr == nil {
++        return -1
++    }
++    outPtr.pointee = nil
++    outLen.pointee = 0
++
++    gState.lock.lock()
++    let (rc, maybeKey) = resolveOrCreateKeyLocked()
++    gState.lock.unlock()
++    guard rc == 0, let key = maybeKey else {
++        return rc != 0 ? rc : -10
++    }
++
++    let aad = UnsafeRawBufferPointer(start: aadPtr, count: aadLen)
++    let plain = plainLen > 0
++        ? UnsafeRawBufferPointer(start: plainPtr, count: plainLen)
++        : UnsafeRawBufferPointer(start: nil, count: 0)
++
++    do {
++        let sealed = try AES.GCM.seal(plain, using: key, authenticating: aad)
++        guard let combined = sealed.combined, combined.count >= 28 else {
++            return -30
++        }
++        guard let mem = malloc(combined.count) else {
++            return -31
++        }
++        combined.copyBytes(to: mem.assumingMemoryBound(to: UInt8.self), count: combined.count)
++        outPtr.pointee = mem.assumingMemoryBound(to: UInt8.self)
++        outLen.pointee = combined.count
++        return 0
++    } catch {
++        return -32
++    }
++}
++
++@_cdecl("barc_crypto_open")
++public func barcCryptoOpen(
++    _ aadPtr: UnsafePointer<UInt8>?,
++    _ aadLen: Int,
++    _ ctPtr: UnsafePointer<UInt8>?,
++    _ ctLen: Int,
++    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
++    _ outLen: UnsafeMutablePointer<Int>?
++) -> Int32 {
++    guard let aadPtr, aadLen > 0, let ctPtr, ctLen >= 28, let outPtr, let outLen else {
++        return -1
++    }
++    outPtr.pointee = nil
++    outLen.pointee = 0
++
++    gState.lock.lock()
++    let (rc, maybeKey) = resolveOrCreateKeyLocked()
++    gState.lock.unlock()
++    guard rc == 0, let key = maybeKey else {
++        return rc != 0 ? rc : -10
++    }
++
++    let aad = UnsafeRawBufferPointer(start: aadPtr, count: aadLen)
++    let ctData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ctPtr), count: ctLen, deallocator: .none)
++
++    do {
++        let box = try AES.GCM.SealedBox(combined: ctData)
++        var plain = try AES.GCM.open(box, using: key, authenticating: aad)
++        defer { wipeData(&plain) }
++        let allocSize = max(plain.count, 1)
++        guard let mem = malloc(allocSize) else {
++            return -41
++        }
++        if plain.count > 0 {
++            plain.copyBytes(to: mem.assumingMemoryBound(to: UInt8.self), count: plain.count)
++        }
++        outPtr.pointee = mem.assumingMemoryBound(to: UInt8.self)
++        outLen.pointee = plain.count
++        return 0
++    } catch {
++        return -42
++    }
++}
++
++@_cdecl("barc_crypto_shutdown")
++public func barcCryptoShutdown() {
++    gState.lock.lock()
++    defer { gState.lock.unlock() }
++    gState.key = nil
++    gState.keyRejected = false
++}
+--- a/pkg/app/cdp_front.blood
++++ b/pkg/app/cdp_front.blood
+@@ -52,6 +52,10 @@
+     databases: Vec<web.DatabaseImage> = []
+     /// Authoritative `localStorage` contents by origin, updated by page mutations.
+     storage: Map<str, Map<str,str>>
++    /// Optional 64-hex durable profile key (native surface private pipe mode only).
++    barc_profile_key: str = ""
++    barc_profile_dirty: bool = false
++    barc_profile_saved_at: u64 = 0
+ }
+ 
+ priv struct Target {
+@@ -178,6 +182,8 @@
+     /// The profile has changes that aren't in its file, which was written then.
+     unsaved: bool = false
+     saved_at: u64 = 0
++    barc_profiles_enabled: bool = false
++    barc_profiles_error: str = ""
+ 
+     // Interactive agent
+     local_input: bool = false
+@@ -323,10 +329,11 @@
+     f.peers[i].writable = writable
+ }
+ 
+-priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
++priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } {
+     let fd = f.peers[i].fd
+     if fd < 0 { return }
+     let pipe = f.peers[i].pipe
++    if pipe && f.barc_profiles_enabled { barc_profile_flush_all_best_effort(mut f) }
+     driver_disconnect(mut f, i)
+     std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+     let _ = Sys.close(fd)
+@@ -500,7 +507,7 @@
+     }
+ }
+ 
+-priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
++priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } {
+     if ev.writable { flush_peer(mut f, i) }
+     if ev.readable || ev.hangup || ev.error {
+         for _k in 0..16 {
+@@ -521,7 +528,7 @@
+     if f.peers[i].fd >= 0 && f.peers[i].closing && f.peers[i].sent >= f.peers[i].tx.len() { drop_peer(mut f, i) }
+ }
+ 
+-priv fn read_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
++priv fn read_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } {
+     if f.peers[i].fd < 0 || f.peers[i].closing { return }
+     if f.peers[i].pending { return }
+     if f.cfg.tool_policy.enabled && f.peers[i].pipe { mcp_pipe(mut f,i); return }
+@@ -543,7 +550,7 @@
+ }
+ 
+ /// Messages on `--remote-debugging-pipe` end with a zero byte.
+-priv fn read_pipe(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
++priv fn read_pipe(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } {
+     while f.peers[i].fd >= 0 {
+         let n = f.peers[i].rx.len()
+         let end = std.bytes.find_byte(f.peers[i].rx.view_range(0, n), 0, n, 0)
+@@ -816,7 +823,7 @@
+ 
+ /// `listeners` is empty when the client is at the other end of a pipe.
+ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+-    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
++    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } fails { std.sys.IoError } {
+     let events: Vec<std.sys.PollEvent> = []
+     while !f.quit {
+         if !f.calls.is_empty() { driver_expire(mut f) }
+@@ -833,6 +840,7 @@
+                 profile_save(f, profile)
+             } else if (wait ?? 1_000_000_000) > 100_000_000 { wait = .Some(100_000_000) }
+         }
++        if barc_profile_tick(mut f) is .Some(cap) && (wait ?? std.u64.MAX) > cap { wait = .Some(cap) }
+         if f.cfg.tool_policy.enabled && !f.browsers.is_empty() {
+             let interval: u64 = if f.browsers.any({ b => b.seq != 0 }) { 30_000_000 } else { 5_000_000_000 }
+             if (wait ?? std.u64.MAX) > interval { wait = .Some(interval) }
+@@ -869,7 +877,7 @@
+ }
+ 
+ /// Serve DevTools until told to stop.
+-priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
++priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } fails { std.sys.IoError } {
+     // Launchers may close the stderr pipe as soon as they read the DevTools
+     // URL. The next write (often the BiDi URL) must not kill the browser.
+     let sigpipe = std.sys.ignore_sigpipe_scoped() catch {
+@@ -902,6 +910,7 @@
+         cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
+         scratch: std.bytes.Bytes.zeroed(262_144)
+     }
++    barc_profile_init_front(mut f)
+     defer {
+         for t in 0..f.targets.len() { stop_page(mut f, t) }
+         while !f.spares.is_empty() { discard_spare(mut f,0) }
+@@ -911,6 +920,7 @@
+             let st = std.sys.SpawnStatus { value: 0 }
+             let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+         }
++        BarcProfile.shutdown()
+         std.sys.Poll.close(mut f.poller) ?? ()
+     }
+     // Session 0 is nobody, so 0 can mean "none".
+@@ -969,6 +979,7 @@
+     }
+     let end = try front_loop(mut f, profile, listeners, signals)
+     profile_save(f,profile)
++    barc_profile_flush_all_best_effort(mut f)
+     if end is .Err(e) { fail e }
+     0
+ }
+--- /dev/null
++++ b/pkg/app/cdp_profile.blood
+@@ -0,0 +1,269 @@
++/// Encrypted-at-rest durable browser contexts for Barc's windowed Blood helper.
++///
++/// Activated ONLY when `--barc-native-surface` is paired with a private
++/// `--remote-debugging-pipe` (no TCP listener, no WebDriver/BiDi/MCP) and the
++/// parent supplies a validated 0700 directory in `BARC_BLOOD_PROFILE_DIR`.
++///
++/// Uses upstream profile persistence semantics (unexpired persistent cookies
++/// and per-origin `localStorage`; never session-only cookies or private
++/// contexts). Plaintext never touches disk; all file I/O is encrypted via
++/// Swift CryptoKit AES-256-GCM in `barc_profile_crypto.swift`.
++namespace app
++
++pub shareable extern service BarcProfile {
++    fn init() -> i32 = "barc_profile_init"
++    fn ensure_key() -> i32 = "barc_profile_ensure_key"
++    fn open_read(key: [u8], mut out_info: [u64]) -> Option<std.ffi.Ptr<u8>> = "barc_profile_open_read"
++    fn copy_and_free(handle: std.ffi.Ptr<u8>, mut dst: [u8]) -> i32 = "barc_profile_copy_and_free"
++    fn save(key: [u8], data: [u8]) -> i32 = "barc_profile_save"
++    fn delete_file(key: [u8]) -> i32 = "barc_profile_delete"
++    fn shutdown() = "barc_profile_shutdown"
++}
++
++priv const BARC_PROFILE_KEY_LEN: u64 = 64
++priv const BARC_PROFILE_FLUSH_INTERVAL_NS: u64 = 1_000_000_000
++
++priv fn barc_profiles_mode_allowed(cfg: CdpConfig) -> bool {
++    cfg.page.native_surface
++        && cfg.pipe
++        && !cfg.port_given
++        && !cfg.webdriver
++        && !cfg.bidi
++        && !cfg.tool_policy.enabled
++}
++
++priv fn barc_profile_is_valid_key(key: str) -> bool {
++    if key.len() != BARC_PROFILE_KEY_LEN { return false }
++    for b in octets(key) {
++        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
++    }
++    true
++}
++
++priv fn barc_profile_init_front(mut f: Front) needs { BarcProfile } {
++    f.barc_profiles_enabled = false
++    f.barc_profiles_error = ""
++    if !barc_profiles_mode_allowed(f.cfg) { return }
++    let rc = BarcProfile.init()
++    if rc == 1 {
++        f.barc_profiles_enabled = true
++    } else if rc < 0 {
++        f.barc_profiles_error = match rc {
++            -2 | -3 | -4 => "BARC_BLOOD_PROFILE_DIR must be an existing 0700 directory owned by the current user"
++            -5 | -6 | -7 => "BARC_BLOOD_PROFILE_KEY_FD failed validation (requires exact 32 non-zero key bytes)"
++            _ => "Failed to initialize Barc persistent profile store"
++        }
++    }
++}
++
++priv fn barc_profile_mark_dirty(mut f: Front, ctx: u64) {
++    if ctx < f.contexts.len() && !f.contexts[ctx].barc_profile_key.is_empty() {
++        f.contexts[ctx].barc_profile_dirty = true
++    }
++}
++
++priv fn barc_profile_load_into(mut context: Context, key: str) needs { std.sys.Host, BarcProfile } fails { CdpError } {
++    let info: [u64; 2] = [0; 2]
++    let handle = BarcProfile.open_read(key, mut info)
++    let .Some(h) = handle else {
++        if info[0] == 1 { return } // ENOENT: fresh durable profile starts empty.
++        if info[0] == 2 {
++            fail cdp_fail("Persistent profile encryption key is unavailable")
++        }
++        fail cdp_fail("Failed to read or decrypt Barc persistent profile")
++    }
++    let len = info[1]
++    if len == 0 || len > PROFILE_MAX {
++        let empty = std.bytes.Bytes.new()
++        let _ = BarcProfile.copy_and_free(h, mut empty.slice_mut(0, 0))
++        fail cdp_fail("Invalid decrypted Barc persistent profile size")
++    }
++    let buf = std.bytes.Bytes.zeroed(len)
++    let rc = BarcProfile.copy_and_free(h, mut buf.slice_mut(0, len))
++    if rc != 0 {
++        fail cdp_fail("Failed to copy decrypted Barc persistent profile")
++    }
++    let v = std.json.decode_value_bytes(buf.view_of(), 32) catch {
++        std.json.Bad { .. } => fail cdp_fail("Corrupted Barc persistent profile payload")
++    }
++    if !v.is_object() {
++        fail cdp_fail("Invalid Barc persistent profile payload")
++    }
++    let now = std.sys.Clock.wall().ns / 1_000_000_000
++    let cookies = cookies_of(j_at(v, "cookies"))
++    cookies.retain { c => c.expires is .Some(exp) && exp > now }
++    context.cookies = cookies_json(cookies)
++    let stores = j_at(v, "storage")
++    for i in 0..std.num.min(stores.len(), 4096) {
++        let .Some(s) = stores.at_view(i) else { continue }
++        if s.at_view(0) is .Some(o) && s.at_view(1) is .Some(items) {
++            let origin = o.as_str() ?? continue
++            if !items.is_object() || origin_of(origin) != origin || origin == "://" { continue }
++            context.storage.insert(base.own(origin), storage_items_of(items.to_owned()))
++        }
++    }
++}
++
++priv fn barc_profile_serialize(f: Front, at: u64) -> str needs { std.sys.Host } fails { CdpError } {
++    if at >= f.contexts.len() { fail cdp_fail("Browser context not found") }
++    let now = std.sys.Clock.wall().ns / 1_000_000_000
++    let cookies = jar_of(f, at)
++    cookies.retain { c => c.expires is .Some(exp) && exp > now }
++    let data = "{\"cookies\":${cookies_json(cookies)},\"storage\":["
++    let count: u64 = 0
++    f.contexts[at].storage.for_each { origin, items =>
++        if data.len() < PROFILE_MAX && !items.is_empty() {
++            if count != 0 { data.push(",") }
++            data.push("[${q(origin)},${storage_items_json(items)}]")
++            count += 1
++        }
++    }
++    data.push("]}")
++    if data.len() > PROFILE_MAX || count > 4096 {
++        fail cdp_fail("Barc persistent profile exceeds size limit")
++    }
++    data
++}
++
++priv fn barc_profile_save_context(mut f: Front, at: u64) needs { std.sys.Host, BarcProfile } fails { CdpError } {
++    if !f.barc_profiles_enabled || at >= f.contexts.len() { return }
++    let key = f.contexts[at].barc_profile_key.clone()
++    if key.is_empty() { return }
++    let data = barc_profile_serialize(f, at)?
++    let rc = BarcProfile.save(key, data)
++    if rc != 0 {
++        fail cdp_fail("Failed to encrypt and save Barc persistent profile")
++    }
++    f.contexts[at].barc_profile_dirty = false
++    f.contexts[at].barc_profile_saved_at = std.perf.now_ns()
++}
++
++priv fn barc_profile_flush_all(mut f: Front) needs { std.sys.Host, BarcProfile } fails { CdpError } {
++    if !f.barc_profiles_enabled {
++        let msg = if !f.barc_profiles_error.is_empty() { f.barc_profiles_error.clone() }
++            else { "Barc persistent profiles are not enabled" }
++        fail cdp_fail(msg)
++    }
++    for i in 0..f.contexts.len() {
++        if !f.contexts[i].barc_profile_key.is_empty() {
++            barc_profile_save_context(mut f, i)?
++        }
++    }
++}
++
++priv fn barc_profile_flush_all_best_effort(mut f: Front) needs { std.sys.Host, BarcProfile } {
++    if !f.barc_profiles_enabled { return }
++    for i in 0..f.contexts.len() {
++        if !f.contexts[i].barc_profile_key.is_empty() {
++            let _ = try barc_profile_save_context(mut f, i)
++        }
++    }
++}
++
++/// Periodic flush for dirty durable contexts in `front_loop`.
++/// Returns an optional sleep cap in nanoseconds (no wakeups when clean).
++priv fn barc_profile_tick(mut f: Front) -> Option<u64> needs { std.sys.Host, BarcProfile } {
++    if !f.barc_profiles_enabled { return .None }
++    let now = std.perf.now_ns()
++    let has_pending = false
++    for i in 0..f.contexts.len() {
++        if f.contexts[i].barc_profile_key.is_empty() || !f.contexts[i].barc_profile_dirty { continue }
++        if now >= f.contexts[i].barc_profile_saved_at + BARC_PROFILE_FLUSH_INTERVAL_NS {
++            let saved = try barc_profile_save_context(mut f, i)
++            if saved.is_err() {
++                // Back off on transient failure instead of spinning.
++                f.contexts[i].barc_profile_saved_at = now
++                has_pending = true
++            }
++        } else {
++            has_pending = true
++        }
++    }
++    if has_pending { .Some(100_000_000) } else { .None }
++}
++
++priv fn barc_profile_create_context(mut f: Front, s: u32, params: std.json.Value) -> str
++    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } fails { CdpError } {
++    let key: str = ""
++    if params.get_view("barcProfileKey") is .Some(raw) {
++        let .Some(text) = raw.as_str() else {
++            fail cdp_params("barcProfileKey must be a 64-character lowercase hex string")
++        }
++        if !barc_profile_is_valid_key(text) {
++            fail cdp_params("barcProfileKey must be exactly 64 lowercase hex characters")
++        }
++        let peer = f.sessions[s].peer
++        if !barc_profiles_mode_allowed(f.cfg) || peer >= f.peers.len() || !f.peers[peer].pipe {
++            fail cdp_fail("barcProfileKey requires --barc-native-surface over --remote-debugging-pipe")
++        }
++        if !f.barc_profiles_enabled {
++            let msg = if !f.barc_profiles_error.is_empty() { f.barc_profiles_error.clone() }
++                else { "barcProfileKey requires a valid 0700 BARC_BLOOD_PROFILE_DIR" }
++            fail cdp_fail(msg)
++        }
++        if j_bool(params, "disposeOnDetach", false) {
++            fail cdp_params("barcProfileKey cannot be combined with disposeOnDetach")
++        }
++        if f.contexts.any({ c => c.barc_profile_key == text }) {
++            fail cdp_fail("A durable browser context for this barcProfileKey is already active")
++        }
++        key = base.own(text)
++    }
++
++    let id = hex_id()
++    let owner: Option<u64> = if f.cfg.private_clients || j_bool(params, "disposeOnDetach", false) { .Some(f.sessions[s].peer) } else { .None }
++    let home = find_context(f, f.peers[f.sessions[s].peer].home)
++    let browser_insecure = if home is .Some(i) { f.contexts[i].browser_insecure } else { false }
++    let ctx = Context {
++        id: id.clone(), owner, browser_insecure
++        proxy: j_str(params, "proxyServer"), no_proxy: j_str(params, "proxyBypassList")
++        storage: Map.new(), names: Map.new()
++        barc_profile_key: key.clone()
++        barc_profile_dirty: false
++        barc_profile_saved_at: std.perf.now_ns()
++    }
++    if !key.is_empty() {
++        barc_profile_load_into(mut ctx, key)?
++    }
++    f.contexts.push(move ctx)
++    if shared_driver(f) is .Some(d) { f.drivers[d].contexts.push(id.clone()) }
++    "{\"browserContextId\":\"$id\"}"
++}
++
++priv fn barc_profile_dispose_context(mut f: Front, s: u32, params: std.json.Value) -> str
++    needs { std.sys.Host, std.sys.ProcSys, Sys, BarcProfile } fails { CdpError } {
++    let c = need_context(f, s, params)?
++    if c == 0 || f.contexts[c].id == f.peers[f.sessions[s].peer].home {
++        fail cdp_fail("Failed to find browser context with id ${j_str(params, "browserContextId")}")
++    }
++    let id = f.contexts[c].id.clone()
++    let key = f.contexts[c].barc_profile_key.clone()
++    f.contexts[c].barc_profile_key = ""
++    f.contexts[c].barc_profile_dirty = false
++    dispose_context(mut f, id)
++    if !key.is_empty() && f.barc_profiles_enabled {
++        let rc = BarcProfile.delete_file(key)
++        if rc != 0 {
++            fail cdp_fail("Failed to delete Barc persistent profile file")
++        }
++    }
++    "{}"
++}
++
++priv fn barc_profile_flush_command(mut f: Front, s: u32, params: std.json.Value) -> str
++    needs { std.sys.Host, BarcProfile } fails { CdpError } {
++    let peer = f.sessions[s].peer
++    if !(f.sessions[s].kind is .Browser) {
++        fail cdp_fail("Blood.flushProfiles is a browser-level method")
++    }
++    if !barc_profiles_mode_allowed(f.cfg) || peer >= f.peers.len() || !f.peers[peer].pipe {
++        fail cdp_fail("Blood.flushProfiles requires --barc-native-surface over --remote-debugging-pipe")
++    }
++    if !params.is_null() {
++        if !params.is_object() || !j_keys(params).is_empty() {
++            fail cdp_params("Blood.flushProfiles takes no parameters")
++        }
++    }
++    barc_profile_flush_all(mut f)?
++    "{\"ok\":true}"
++}
+--- a/pkg/app/cdp_storage.blood
++++ b/pkg/app/cdp_storage.blood
+@@ -70,12 +70,14 @@
+                 put_cookie(mut all, move ck, unix)
+             }
+             f.contexts[c].cookies = cookies_json(all)
++            barc_profile_mark_dirty(mut f, c)
+             share_cookies(mut f, c)
+             if single { "{\"success\":true}" } else { "{}" }
+         }
+         "Storage.clearCookies" | "Network.clearBrowserCookies" => {
+             let c = context_of(f, s, params)?
+             f.contexts[c].cookies = "[]"
++            barc_profile_mark_dirty(mut f, c)
+             share_cookies(mut f, c)
+             "{}"
+         }
+@@ -92,6 +94,7 @@
+             let ancestor = j_bool(j_at(params,"partitionKey"),"hasCrossSiteAncestor",false)
+             all.retain { x => x.partition != site || x.cross_site_ancestor != ancestor || x.name != name || (path != "" && x.path != path) || !(if domain != "" { x.domain == domain } else { cookie_applies(x,url,site,ancestor) }) }
+             f.contexts[c].cookies = cookies_json(all)
++            barc_profile_mark_dirty(mut f, c)
+             share_cookies(mut f, c)
+             "{}"
+         }
+--- a/pkg/app/cdp_target.blood
++++ b/pkg/app/cdp_target.blood
+@@ -214,6 +214,7 @@
+             let all = net.merge_cookie_changes(jar_of(f,ctx),changes,unix)
+             f.contexts[ctx].cookies = cookies_json(all)
+             if ctx == 0 { f.unsaved = true }
++            barc_profile_mark_dirty(mut f, ctx)
+             share_cookies(mut f, ctx)
+         }
+         "database" => share_database(mut f, ctx, t, v)
+@@ -222,6 +223,7 @@
+             if origin.is_empty() || origin == "null" { return }
+             let old = merge_storage_change(mut f.contexts[ctx],v)
+             if ctx == 0 { f.unsaved = true }
++            barc_profile_mark_dirty(mut f, ctx)
+             let from = host_of(f,t)
+             for i in 0..f.targets.len() {
+                 if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id {
+@@ -252,6 +254,7 @@
+ /// Methods that aren't in a page's hands though a page session may send them.
+ priv fn front_method(method: str) -> bool {
+     method.starts_with("Target.") || method.starts_with("Browser.") || method.starts_with("SystemInfo.")
++        || method == "Blood.flushProfiles"
+         || method is "Page.bringToFront" | "Emulation.getScreenInfos" | "Emulation.addScreen" | "Emulation.removeScreen"
+         || method is "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies"
+         || method is "Network.getCookies" | "Network.getAllCookies" | "Network.setCookie" | "Network.setCookies"
+@@ -303,7 +306,7 @@
+     }
+ }
+ 
+-priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
++priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } {
+     let v = std.json.Value.Null
+     let h = command_header(body) ?? .None
+     if h.is_none() {
+@@ -375,7 +378,18 @@
+         }
+         return
+     }
+-    let r = try front_command(mut f, s, method, params)
++    let r = match method {
++        "Blood.flushProfiles" => try barc_profile_flush_command(mut f, s, params)
++        "Target.createBrowserContext" => try barc_profile_create_context(mut f, s, params)
++        "Target.disposeBrowserContext" => try barc_profile_dispose_context(mut f, s, params)
++        "Browser.close" => {
++            if f.barc_profiles_enabled && f.peers[peer].pipe {
++                barc_profile_flush_all_best_effort(mut f)
++            }
++            try front_command(mut f, s, method, params)
++        }
++        _ => try front_command(mut f, s, method, params)
++    }
+     reply(mut f, peer, id, sid, r)
+     // After the answer, as Chrome does it.
+     if r.is_ok() {
+--- a/pkg/app/control_profile.blood
++++ b/pkg/app/control_profile.blood
+@@ -10,7 +10,7 @@
+     1
+ }
+ 
+-priv fn cdp_serve(move cfg:CdpConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
++priv fn cdp_serve(move cfg:CdpConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } fails { std.sys.IoError } {
+     if cfg.user_data_dir == "" || cfg.private_clients || !cfg.page.files || cfg.token != "" {
+         return serve_profile(move cfg,"")?
+     }
+--- a/pkg/app/main.blood
++++ b/pkg/app/main.blood
+@@ -4,7 +4,7 @@
+ 
+ pub fn main() -> u8 {
+     let entered = std.perf.now_ns()
+-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Sys, jsjit.Native, BarcSurface } {
++    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, Sys, jsjit.Native, BarcSurface, BarcProfile } {
+         let args = std.os.args()
+         if std.os.target() is .Windows && args.len() == 2 && args[0] == "__windows_root" {
+             let der = std.enc.base64_decode_vec(args[1], .Standard) ?? return 2
+--- a/pkg/app/mcp.blood
++++ b/pkg/app/mcp.blood
+@@ -19,7 +19,7 @@
+ Without --tools all tools are available. Local files and private networks are off by default.
+ """
+ 
+-priv fn mcp_command(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError, std.sys.IoError } {
++priv fn mcp_command(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys, BarcProfile } fails { ApiError, std.sys.IoError } {
+     if args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out(MCP_HELP)?; return 0 }
+     let cfg = tool_config(args)?
+     cdp_serve(cfg)?
+--- a/pkg/app/package.blood
++++ b/pkg/app/package.blood
+@@ -5,8 +5,14 @@
+     entry: "app.main"
+     // The service starts and limits its page processes with system calls `std.sys` doesn't wrap.
+     ffi: Ffi {
+-        symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt", "barc_surface_supported", "barc_surface_attach", "barc_surface_publish", "barc_surface_detach"]
+-        common: Link { c_sources: ["barc_surface.c"] }
++        symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt", "barc_surface_supported", "barc_surface_attach", "barc_surface_publish", "barc_surface_detach", "barc_profile_init", "barc_profile_ensure_key", "barc_profile_open_read", "barc_profile_copy_and_free", "barc_profile_save", "barc_profile_delete", "barc_profile_shutdown"]
++        common: Link { c_sources: ["barc_surface.c", "barc_profile.c"] }
++        macos: Link {
++            libs: ["barc_profile_crypto"]
++            lib_dirs: ["."]
++            frameworks: ["CryptoKit", "Security", "Foundation"]
++            ld_flags: ["-L/usr/lib/swift", "-Wl,-rpath,/usr/lib/swift"]
++        }
+     }
+     deps: [
+         Dep { name: "jsjit", allow_ffi: true }
+--- a/pkg/app/pool.blood
++++ b/pkg/app/pool.blood
+@@ -85,7 +85,7 @@
+ pub const WORKER_TOKEN: u64 = 0x8000_0000_0000_0000
+ 
+ /// Variables a page process has no business seeing.
+-priv const HIDDEN_ENV: [str; 4] = ["BLOOD_BROWSER_TOKEN=", "CREDENTIALS_DIRECTORY=", "NOTIFY_SOCKET=", "INVOCATION_ID="]
++priv const HIDDEN_ENV: [str; 6] = ["BLOOD_BROWSER_TOKEN=", "CREDENTIALS_DIRECTORY=", "NOTIFY_SOCKET=", "INVOCATION_ID=", "BARC_BLOOD_PROFILE_DIR=", "BARC_BLOOD_PROFILE_KEY_FD="]
+ 
+ pub fn Pool.new(move config: PoolConfig) -> Pool needs { std.sys.ProcSys, Sys } {
+     let env: Vec<str> = []

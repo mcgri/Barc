@@ -114,8 +114,8 @@ final class TabRowView: NSTableCellView {
     var onToggleMute: (() -> Void)?
     var onResetPinnedPage: ((_ keepingCurrentPage: Bool) -> Bool)?
 
-    /// Exposed so the caller can drive it from a `Tab` without this view ever
-    /// seeing one.
+    /// Bound by the sidebar whenever the table reuses this row.
+    let bloodButton = BloodTabButton()
     let favicon = FaviconImageView()
 
     var isSelected = false {
@@ -317,6 +317,7 @@ final class TabRowView: NSTableCellView {
         idleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(favicon)
+        addSubview(bloodButton)
         emojiLabel.font = .systemFont(ofSize: 13)
         emojiLabel.alignment = .center
         emojiLabel.isHidden = true
@@ -419,7 +420,9 @@ final class TabRowView: NSTableCellView {
         NSLayoutConstraint.activate([
             leading,
             favicon.centerYAnchor.constraint(equalTo: pillStrip.centerYAnchor),
-            titleStack.leadingAnchor.constraint(equalTo: favicon.trailingAnchor, constant: Style.Metrics.rowContentSpacing+1),
+            bloodButton.leadingAnchor.constraint(equalTo: favicon.trailingAnchor),
+            bloodButton.centerYAnchor.constraint(equalTo: favicon.centerYAnchor),
+            titleStack.leadingAnchor.constraint(equalTo: bloodButton.trailingAnchor, constant: Style.Metrics.rowContentSpacing+1),
             titleCenter,
             titleEdge,
             titleLabel.widthAnchor.constraint(equalTo: titleStack.widthAnchor),

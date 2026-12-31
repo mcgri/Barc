@@ -61,6 +61,8 @@ struct SessionSnapshot: Codable, Equatable, Sendable {
         /// Stable within a multi-pane Favorite, independent of runtime tab IDs.
         var pinnedMemberID: UUID? = nil
         var hibernationViewport: PageViewport? = nil
+        /// Only the engine choice, scoped to the original profile. No website data.
+        var bloodProfileOnRestore: String? = nil
     }
 
     struct Split: Codable, Equatable, Sendable {

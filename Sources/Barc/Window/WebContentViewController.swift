@@ -362,15 +362,16 @@ final class WebContentViewController: NSViewController {
             container.show(nil, failure: nil, url: nil, onRetry: nil)
             return
         }
+        tab.restoreBloodIfNeeded()
         tab.markActive()
         if tab.showsStartPage { refreshStartPage(for: tab) }
         // Avoid spawning a live WKWebView + WebKit XPC process tree behind the
-        // opaque native StartPageView until the user navigates or wakes a suspended tab.
-        let activeWebView = (tab.showsStartPage && tab.currentWebView == nil && !tab.isSuspended) ? nil : tab.webView()
+        // opaque native StartPageView or an isolated experimental Blood tab.
+        let activeWebView = (tab.usesAlternateEngine || (tab.showsStartPage && tab.currentWebView == nil && !tab.isSuspended)) ? nil : tab.webView()
         container.show(
             activeWebView,
             document: tab.contentOverlay,
-            failure: tab.failure,
+            failure: tab.usesAlternateEngine ? nil : tab.failure,
             url: tab.displayURL,
             onRetry: { [weak tab] in tab?.reload() }
         )

@@ -168,6 +168,10 @@ final class Settings {
         static let reduceAnimations = "reduceAnimations"
         static let minimalRAMMode = "minimalRAMMode"
         static let backgroundActiveTabSleepMinutes = "backgroundActiveTabSleepMinutes"
+        static let persistBloodProfile = "persistBloodProfile"
+        static let shareBloodProfile = "shareBloodProfile"
+        static let retainBloodSession = "retainBloodSession"
+        static let experimentalBloodEngineEnabled = "experimentalBloodEngineEnabled"
     }
 
     private let defaults: UserDefaults
@@ -294,6 +298,7 @@ final class Settings {
             Key.hideGenericPageElements: false,
             Key.blockHostilePageBehaviour: true,
             Key.showDevelopMenu: true,
+            Key.experimentalBloodEngineEnabled: false,
             Key.mouseGestures: true,
             Key.rockerGestures: true,
             Key.gestureTrails: true,
@@ -1615,6 +1620,37 @@ final class Settings {
         let minutes = defaults.object(forKey: Key.backgroundActiveTabSleepMinutes) as? Int ?? 5
         return minutes > 0 ? TimeInterval(minutes) * 60 : nil
     }
+
+    enum BloodSignInMode: Int {
+        case isolated, sameTab, profile, persistent
+    }
+
+    var bloodSignInMode: BloodSignInMode {
+        get {
+            if defaults.bool(forKey: Key.persistBloodProfile) { return .persistent }
+            if defaults.bool(forKey: Key.shareBloodProfile) { return .profile }
+            return defaults.bool(forKey: Key.retainBloodSession) ? .sameTab : .isolated
+        }
+        set {
+            guard newValue != bloodSignInMode else { return }
+            defaults.set(newValue == .persistent, forKey: Key.persistBloodProfile)
+            defaults.set(newValue == .profile, forKey: Key.shareBloodProfile)
+            defaults.set(newValue == .sameTab, forKey: Key.retainBloodSession)
+            if self === Settings.shared { Tab.resetBloodContinuity() }
+        }
+    }
+
+    var retainBloodSession: Bool { bloodSignInMode != .isolated }
+
+    /// Opt-in flag for per-tab experimental Blood Browser engine mode.
+    /// Defaults to `false`; WebKit always remains the default engine.
+    var experimentalBloodEngineEnabled: Bool {
+        get { defaults.bool(forKey: Key.experimentalBloodEngineEnabled) }
+        set {
+            defaults.set(newValue, forKey: Key.experimentalBloodEngineEnabled)
+            NotificationCenter.default.post(name: .bloodEngineSettingDidChange, object: self)
+        }
+    }
 }
 
 /// A user-subscribed external Adblock Plus / uBlock Origin filter list.
@@ -1648,5 +1684,6 @@ extension Notification.Name {
     static let blockHostilePageBehaviourDidChange = Notification.Name("blockHostilePageBehaviourDidChange")
     static let iCloudInboxSettingsDidChange = Notification.Name("iCloudInboxSettingsDidChange")
     static let webPanelSettingsDidChange = Notification.Name("webPanelSettingsDidChange")
+    static let bloodEngineSettingDidChange = Notification.Name("bloodEngineSettingDidChange")
 }
 

@@ -56,8 +56,12 @@ struct SidebarTabActionsTests {
         let sidebar = SidebarViewController(session: session)
         let menu = sidebar.makeTabMenu(for: tab)
         let titles = menu.items.filter { !$0.isAlternate }.map { $0.isSeparatorItem ? "-" : $0.title }
-        #expect(titles == ["Copy Link", "-", "Change Icon…", "Rename…", "Mute", "Edit Pinned Page", "-",
-                           "Open in Split View", "Duplicate", "Move to", "-", "Remove Pin"])
+        var expected = ["Copy Link", "-", "Change Icon…", "Rename…", "Mute", "Edit Pinned Page", "-",
+                        "Open in Split View"]
+        if ChromiumEngine.available { expected.append("Switch to Chromium (Experimental)") }
+        if BloodEngineAvailability.isEnabled { expected.append("Switch to Blood Engine (Experimental)") }
+        expected += ["Duplicate", "Move to", "-", "Remove Pin"]
+        #expect(titles == expected)
         let options = try #require(menu.items.first { $0.title == "Edit Pinned Page" }?.submenu)
         #expect(options.items.map(\.title) == ["Replace Pinned URL with Current", "Edit…"])
         #expect(options.items[0].isEnabled == false)

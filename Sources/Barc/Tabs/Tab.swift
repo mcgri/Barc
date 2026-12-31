@@ -46,6 +46,12 @@ extension TabDelegate {
 /// policy that decides when a background tab should be unloaded.
 @MainActor
 final class Tab: Identifiable {
+    enum EngineMode: Equatable, Sendable {
+        case webKit
+        case blood
+        case chromium
+    }
+
     let id = UUID()
 
     weak var delegate: TabDelegate?
@@ -310,6 +316,10 @@ final class Tab: Identifiable {
 
     /// Captures a screenshot of this tab.
     func captureScreenshot(scope: ScreenshotScope) async throws -> NSImage {
+        if usesAlternateEngine {
+            if let image = bloodSession?.latestImage { return image }
+            throw CocoaError(.fileReadUnknown)
+        }
         let wv = webView()
         return try await ScreenshotService.capture(webView: wv, scope: scope)
     }
@@ -508,8 +518,82 @@ final class Tab: Identifiable {
     private var blankIsStartPage = false
 
     /// Whatever is drawn over the web view for this tab: a document it is
-    /// showing, or the start page. Nil for an ordinary web page.
+    /// showing, the experimental Blood Browser surface, or the start page.
+    /// Nil for an ordinary WebKit web page.
+    private(set) var engineMode: EngineMode = .webKit
+    var usesBloodEngine: Bool { engineMode == .blood }
+    var usesChromiumEngine: Bool { engineMode == .chromium }
+    var usesAlternateEngine: Bool { engineMode != .webKit }
+    private var nativeView: (any WindowEngineView)?
+    private var nativeCanGoBack = false
+    private var nativeCanGoForward = false
+    private var pendingBloodRestore = false
+
+    /// Restore only on first presentation. Background tabs must not start workers.
+    func restoreBloodIfNeeded() {
+        guard pendingBloodRestore else { return }
+        pendingBloodRestore = false
+        guard !isPrivate, !usesAlternateEngine, loadedWebView == nil,
+              Settings.shared.bloodSignInMode == .persistent,
+              BloodEngineAvailability.isEnabled, BloodSwitchPolicy.canOpenInOtherEngine(url) else { return }
+        switchToBloodEngine()
+    }
+
+    private var bloodSession: BloodTabSession?
+    private weak var continuityService: BloodEngineService?
+    private static let continuityTabs = NSHashTable<Tab>.weakObjects()
+
+    /// A Blood context can contain multiple sites. Discard it as a unit.
+    static func resetBloodContinuity(for identities: Set<Space.Identity>? = nil) {
+        if let identities {
+            for identity in identities {
+                BloodEngineService.shared.discardRetainedContexts(for: identity)
+                BloodEngineService.persistent.discardRetainedContexts(for: identity)
+            }
+        } else {
+            BloodEngineService.shared.discardAllRetainedContexts()
+            BloodEngineService.persistent.discardAllRetainedContexts()
+        }
+        for tab in returnTabs.allObjects where identities?.contains(tab.identity) ?? true {
+            tab.webKitReturnPage = nil
+        }
+        for tab in continuityTabs.allObjects {
+            guard identities?.contains(tab.identity) ?? true else { continue }
+            if let service = tab.continuityService, service !== BloodEngineService.shared, service !== BloodEngineService.persistent {
+                service.discardRetainedContexts(for: tab.identity)
+            }
+            tab.discardBloodContinuity()
+            if tab.usesBloodEngine {
+                tab.tearDownWindowEngine()
+                tab.engineMode = .webKit
+                tab.load(StartPage.url)
+            }
+        }
+    }
+
+    private func discardBloodContinuity() {
+        continuityService?.discardRetainedContexts(forTabID: id)
+        continuityService = nil
+        Self.continuityTabs.remove(self)
+    }
+
+    // In-memory only. This WebKit state is never sent to Blood or written
+    // into a session snapshot while the alternate page is showing.
+    private struct WebKitReturnPage {
+        let url: URL
+        let title: String?
+        let history: Data?
+    }
+    private var webKitReturnPage: WebKitReturnPage?
+    private static let returnTabs = NSHashTable<Tab>.weakObjects()
+    private var bloodView: BloodTabView?
+
+    /// Exposes the active Blood session for inspection and testing.
+    var activeBloodSession: BloodTabSession? { bloodSession }
+
     var contentOverlay: NSView? {
+        if let nativeView { return nativeView }
+        if let bloodView, usesAlternateEngine { return bloodView }
         if let documentView { return documentView }
         if showsStartPage {
             if let startPageView { return startPageView }
@@ -711,15 +795,17 @@ final class Tab: Identifiable {
     /// Cached script activity is deliberately rechecked by that inspection:
     /// it must not permanently exclude a page after a call or capture ends.
     var allowsAutomaticHibernation: Bool {
+        guard !usesAlternateEngine else { return false }
         guard let view = loadedWebView else { return false }
         return !keepsAwake && !isLocked && !isLoading && document == nil
             && autoReloadInterval == nil && !isInPictureInPicture && !isPlayingAudio
             && PageHibernationGuard.nativeActivityAllowsSleep(view)
     }
 
-    var isLoaded: Bool { loadedWebView != nil }
+    var isLoaded: Bool { loadedWebView != nil || bloodSession != nil || nativeView != nil }
 
     var automaticSleepExplanation: String {
+        if usesAlternateEngine { return "Experimental browser engine tab" }
         guard let view = loadedWebView else { return "Asleep" }
         if keepsAwake { return "Keep Awake is enabled" }
         if isLocked { return "Tab is locked" }
@@ -752,7 +838,7 @@ final class Tab: Identifiable {
     /// one the sidebar should ask anyone to care about. Both are costing
     /// nothing and neither is open. This is what "sleeping" means to a user,
     /// and so it is what the moon, the dimming and the idle badge key off.
-    var isAsleep: Bool { loadedWebView == nil }
+    var isAsleep: Bool { !isLoaded }
 
     /// Set by `BrowserSession` when a pinned shortcut opens this tab.
     func setPinnedSiteID(_ id: UUID?) {
@@ -824,8 +910,16 @@ final class Tab: Identifiable {
         didChange.send()
     }
 
-    var canGoBack: Bool { loadedWebView?.canGoBack ?? false }
-    var canGoForward: Bool { loadedWebView?.canGoForward ?? false }
+    var canGoBack: Bool {
+        if nativeView != nil { return nativeCanGoBack }
+        if usesAlternateEngine { return bloodSession?.canGoBack ?? false }
+        return loadedWebView?.canGoBack ?? false
+    }
+    var canGoForward: Bool {
+        if nativeView != nil { return nativeCanGoForward }
+        if usesAlternateEngine { return bloodSession?.canGoForward ?? false }
+        return loadedWebView?.canGoForward ?? false
+    }
 
     /// The address to show in the omnibox.
     ///
@@ -840,6 +934,11 @@ final class Tab: Identifiable {
     /// which produce no navigation callbacks at all. Both behaviours were
     /// verified rather than assumed.
     var displayURL: URL {
+        if usesAlternateEngine {
+            if let bloodURL = bloodSession?.currentURL { return bloodURL }
+            if showsStartPage { return StartPage.url }
+            return pendingUserURL ?? url
+        }
         if let document { return document.url }
         if showsStartPage { return StartPage.url }
         return pendingUserURL ?? loadedWebView?.backForwardList.currentItem?.url ?? url
@@ -871,7 +970,7 @@ final class Tab: Identifiable {
     /// An empty Space keeps a native start-page tab as its content owner. It
     /// does not need a second New Tab row alongside the sidebar's action.
     var isSidebarPlaceholder: Bool {
-        StartPage.isStartPage(url) && importedSourceID == nil && groupID == nil && pinnedSiteID == nil
+        !usesAlternateEngine && StartPage.isStartPage(url) && importedSourceID == nil && groupID == nil && pinnedSiteID == nil
             && !keepsInSidebar && !keepsAwake && !isLocked && customName == nil
             && note == nil && emoji == nil && sidebarSymbolName == nil && colorTag == nil && !canGoBack && !canGoForward
     }
@@ -891,6 +990,10 @@ final class Tab: Identifiable {
         blankIsStartPage = showsStartPage
         self.url = snapshot.url
         self.pageTitle = snapshot.title
+        pendingBloodRestore = !identity.isPrivate
+            && snapshot.bloodProfileOnRestore == BloodContinuityScope.profileKey(for: identity)
+            && Settings.shared.bloodSignInMode == .persistent
+            && BloodEngineAvailability.isEnabled
         self.importedSourceID = snapshot.importedSourceID
         self.sidebarPosition = snapshot.sidebarPosition
         self.restoredFavicon = snapshot.favicon
@@ -984,7 +1087,9 @@ final class Tab: Identifiable {
             sidebarSymbolName: sidebarSymbolName,
             pinnedPageURL: pinnedPageURL,
             pinnedMemberID: pinnedMemberID,
-            hibernationViewport: savedHibernationViewport
+            hibernationViewport: savedHibernationViewport,
+            bloodProfileOnRestore: !isPrivate && (pendingBloodRestore || bloodSession?.usesPersistentStorage == true)
+                && BloodSwitchPolicy.canOpenInOtherEngine(url) ? BloodContinuityScope.profileKey(for: identity) : nil
         )
     }
 
@@ -1045,6 +1150,19 @@ final class Tab: Identifiable {
     /// Releases the web view and the WebKit content process backing it, keeping
     /// enough state to restore the page exactly where the user left it.
     func unload() {
+        discardBloodContinuity()
+        unloadPage()
+    }
+
+    private func unloadPage() {
+        if usesAlternateEngine {
+            tearDownWindowEngine()
+            engineMode = .webKit
+            isLoading = false
+            estimatedProgress = 0
+            didChange.send()
+            return
+        }
         guard let webView = loadedWebView else { return }
         failure = nil
         if let rawData = webView.interactionState as? Data {
@@ -1161,9 +1279,225 @@ final class Tab: Identifiable {
             .store(in: &cancellables)
     }
 
+    // MARK: - Windowed browser engines
+
+    /// Install only after the native runtime has been confirmed available.
+    func installChromiumView(_ view: any WindowEngineView) {
+        discardBloodContinuity()
+        let target = prepareEngineSwitch()
+        engineMode = .chromium
+        nativeView = view
+        view.onReturnToWebKit = { [weak self, weak view] in
+            guard let self, let view, self.nativeView === view else { return }
+            self.switchToWebKitEngine()
+        }
+        view.onStateChange = { [weak self, weak view] address, title, loading, back, forward in
+            guard let self, let view, self.nativeView === view else { return }
+            if let address, BloodURLPolicy.validate(address).isAllowed {
+                if self.url != address { self.pageTitle = nil }
+                self.url = address
+                self.pendingUserURL = nil
+                self.showsStartPage = false
+                self.startPageView = nil
+            }
+            if let title, !title.isEmpty {
+                self.noteTitleChanged(title)
+                self.pageTitle = title
+            }
+            self.nativeCanGoBack = back
+            self.nativeCanGoForward = forward
+            self.isLoading = loading
+            self.didChange.send()
+            self.transientDidChange.send()
+        }
+        if let target { view.navigate(to: target) }
+        didChange.send()
+    }
+
+    private func prepareEngineSwitch() -> URL? {
+        pendingBloodRestore = false
+        let targetURL = showsStartPage ? nil : displayURL
+        if usesAlternateEngine { tearDownWindowEngine() }
+        clearDocument()
+        if loadedWebView != nil { unloadPage() }
+        clearStoredInteractionState()
+        failure = nil
+        failedURL = nil
+        isLoading = false
+        estimatedProgress = 0
+        return targetURL
+    }
+
+    /// Switches this tab into an isolated experimental Blood Browser session.
+    /// Retires the web view while keeping a bounded, WebKit-only return history.
+    @discardableResult
+    func switchToBloodEngine(service overrideService: BloodEngineService? = nil,
+                             retainSession: Bool = Settings.shared.retainBloodSession,
+                             shareProfile: Bool = [.profile, .persistent].contains(Settings.shared.bloodSignInMode)) -> Bool {
+        let durable = shareProfile && !isPrivate && Settings.shared.bloodSignInMode == .persistent
+        let service = overrideService ?? (durable ? BloodEngineService.persistent : .shared)
+        let mode: EngineMode = .blood
+        guard engineMode != mode else { return true }
+        var original: WebKitReturnPage?
+        if !showsStartPage {
+            let address = displayURL
+            guard BloodSwitchPolicy.canOpenInOtherEngine(address) else {
+                (delegate as? BrowserSession)?.showToast?(Toast(
+                    symbolName: "lock", message: "Stay in this engine for sign-in links and private addresses.",
+                    identity: "blood-switch-blocked"))
+                return false
+            }
+            if !usesAlternateEngine {
+                let data = loadedWebView?.url == address && !isLoading ? loadedWebView?.interactionState as? Data : nil
+                original = WebKitReturnPage(url: address, title: pageTitle,
+                    history: data.flatMap { $0.count <= 1024 * 1024 ? $0 : nil })
+            }
+        }
+        let targetURL = prepareEngineSwitch()
+        webKitReturnPage = original
+        if original != nil { Self.returnTabs.add(self) }
+
+        let shared = shareProfile && !isPrivate
+        let retain = (retainSession || shared) && !isPrivate
+        if !retain || continuityService !== service { discardBloodContinuity() }
+        if retain {
+            continuityService = service
+            Self.continuityTabs.add(self)
+        }
+        let session = BloodTabSession(
+            service: service,
+            continuityScope: retain ? BloodContinuityScope(tabID: id, identity: identity) : nil,
+            continuityPolicy: shared ? .sharedProfile : (retain ? .enabled(maxRetentionDuration: .seconds(900)) : .disabled)
+        )
+        let view = BloodTabView(session: session)
+        view.originalWebKitURL = original?.url
+        view.onReturnToWebKit = { [weak self] in
+            self?.switchToWebKitEngine()
+        }
+        view.onRetry = { [weak self] in
+            self?.reload()
+        }
+        session.onStateChange = { [weak self, weak view, weak session] state in
+            guard let self, let session, self.bloodSession === session else { return }
+            if let resolvedURL = state.url {
+                self.url = resolvedURL
+                self.pendingUserURL = nil
+                self.showsStartPage = false
+                self.startPageView = nil
+            }
+            if let title = state.title, !title.isEmpty {
+                self.noteTitleChanged(title)
+                self.pageTitle = title
+            }
+            self.isLoading = state.isLoading
+            self.failure = state.failure
+            self.failedURL = state.failure != nil ? state.url : nil
+            view?.update(state: state, hasImage: session.hasRenderedFrame)
+            self.didChange.send()
+            self.transientDidChange.send()
+        }
+
+        engineMode = mode
+        bloodSession = session
+        bloodView = view
+
+        if let targetURL, !StartPage.isStartPage(targetURL) {
+            showsStartPage = false
+            startPageView = nil
+            pendingUserURL = targetURL
+            url = targetURL
+            session.navigate(to: targetURL)
+        }
+        didChange.send()
+        return true
+    }
+
+    /// Returns this tab from experimental Blood mode back to Barc's default WebKit engine.
+    func switchToWebKitEngine(preferOriginal: Bool = false) {
+        guard usesAlternateEngine else { return }
+        let current = displayURL
+        let original = webKitReturnPage
+        let targetURL: URL
+        if usesBloodEngine && !StartPage.isStartPage(current) &&
+            (!BloodSwitchPolicy.canOpenInOtherEngine(current) || failure != nil ||
+             BloodSwitchPolicy.isSignInPage(current) || preferOriginal) {
+            targetURL = original?.url ?? (BloodSwitchPolicy.canOpenInOtherEngine(current) ? current : StartPage.url)
+        } else {
+            targetURL = current
+        }
+        if continuityService != nil { bloodSession?.suspendRetainingContext() }
+        tearDownWindowEngine()
+        if let original, original.url == targetURL {
+            savedInteractionState = original.history
+            pageTitle = original.title
+        } else if targetURL != current {
+            pageTitle = nil
+        }
+        engineMode = .webKit
+        failure = nil
+        failedURL = nil
+        isLoading = false
+        estimatedProgress = 0
+
+        if StartPage.isStartPage(targetURL) {
+            showsStartPage = true
+            blankIsStartPage = true
+            url = StartPage.url
+            pageTitle = nil
+            didChange.send()
+        } else {
+            showsStartPage = false
+            startPageView = nil
+            url = targetURL
+            pendingUserURL = targetURL
+            didChange.send()
+        }
+    }
+
+    private func tearDownWindowEngine() {
+        webKitReturnPage = nil
+        Self.returnTabs.remove(self)
+        nativeView?.onStateChange = nil
+        nativeView?.onReturnToWebKit = nil
+        nativeView?.close()
+        nativeView?.removeFromSuperview()
+        nativeView = nil
+        nativeCanGoBack = false
+        nativeCanGoForward = false
+        bloodSession?.onStateChange = nil
+        bloodSession?.close()
+        bloodSession = nil
+        bloodView?.removeFromSuperview()
+        bloodView = nil
+    }
+
     // MARK: - Navigation
 
     func load(_ url: URL) {
+        pendingBloodRestore = false
+        if usesAlternateEngine {
+            clearDocument()
+            if StartPage.isStartPage(url) {
+                showsStartPage = true
+                self.url = url
+                pendingUserURL = nil
+                failure = nil
+                failedURL = nil
+                isLoading = false
+                didChange.send()
+                return
+            }
+            showsStartPage = false
+            startPageView = nil
+            self.url = url
+            pendingUserURL = url
+            failedURL = nil
+            failure = nil
+            nativeView?.navigate(to: url)
+            bloodSession?.navigate(to: url)
+            didChange.send()
+            return
+        }
         clearDocument()
         if StartPage.isStartPage(url) {
             showsStartPage = true
@@ -1210,6 +1544,12 @@ final class Tab: Identifiable {
     }
 
     func reload() {
+        if usesAlternateEngine {
+            if showsStartPage { return }
+            nativeView?.reload()
+            bloodSession?.reload()
+            return
+        }
         if showsStartPage { return }
         // A document is fetched again from its address; the web view
         // underneath has nothing to do with it.
@@ -1233,6 +1573,11 @@ final class Tab: Identifiable {
     /// Back from a document returns to the page under it, which is what
     /// WebKit still shows: the document was never in its history.
     func goBack() {
+        if usesAlternateEngine {
+            nativeView?.goBack()
+            bloodSession?.goBack()
+            return
+        }
         if showsStartPage { return }
         if document != nil {
             clearDocument()
@@ -1243,8 +1588,22 @@ final class Tab: Identifiable {
         }
         loadedWebView?.goBack()
     }
-    func goForward() { loadedWebView?.goForward() }
-    func stopLoading() { loadedWebView?.stopLoading() }
+    func goForward() {
+        if usesAlternateEngine {
+            nativeView?.goForward()
+            bloodSession?.goForward()
+            return
+        }
+        loadedWebView?.goForward()
+    }
+    func stopLoading() {
+        if usesAlternateEngine {
+            nativeView?.stopLoading()
+            bloodSession?.stopLoading()
+            return
+        }
+        loadedWebView?.stopLoading()
+    }
 
     fileprivate func makeChildTab(with configuration: WKWebViewConfiguration) -> Tab? {
         delegate?.tab(self, requestsNewTabWith: configuration)

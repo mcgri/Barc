@@ -5,7 +5,7 @@ import AppKit
 ///
 /// Presents new version announcements, release notes, download progress,
 /// and prompt to install and relaunch. Also displays security assurances
-/// explaining that WebKit security patches arrive automatically with macOS updates.
+/// explaining how the current build gets WebKit updates.
 @MainActor
 final class UpdateWindowController: NSWindowController {
     let release: UpdateCheck.Release
@@ -253,7 +253,7 @@ final class UpdateWindowController: NSWindowController {
             shieldImageView.heightAnchor.constraint(equalToConstant: 14)
         ])
 
-        let securityLabel = NSTextField(wrappingLabelWithString: "WebKit security patches arrive automatically with macOS system updates.")
+        let securityLabel = NSTextField(wrappingLabelWithString: AboutSettingsViewController.Copy.engineUpdates)
         securityLabel.font = .systemFont(ofSize: 11, weight: .medium)
         securityLabel.textColor = .secondaryLabelColor
 

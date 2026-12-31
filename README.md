@@ -9,13 +9,13 @@
 
 <p align="center">
   <a href="https://barc.cc">barc.cc</a> ·
-  <a href="https://github.com/mcgri/Barc/releases/tag/v0.0.26">Download 0.0.26</a> ·
+  <a href="https://github.com/mcgri/Barc/releases/tag/v0.0.27">Download 0.0.27</a> ·
   <a href="#build-and-run">Build from source</a> ·
   <a href="https://github.com/mcgri/Barc/issues">Issues and ideas</a>
 </p>
 
 <p align="center">
-  macOS 14+ · Apple Silicon &amp; Intel · WebKit · 0 bytes of telemetry · Apache-2.0
+  macOS 26.5+ · Apple Silicon · Custom WebKit · 0 bytes of telemetry · Apache-2.0
 </p>
 
 [![Barc: too lazy to learn a new browser, so I built one.](https://barc.cc/og.png)](https://barc.cc)
@@ -38,12 +38,12 @@ You're welcome to use Barc, share feedback, contribute, or fork it and make it y
 
 | | |
 |---|---|
-| **Engine** | WebKit, the engine macOS already ships. No private copy of Chromium riding along. |
-| **App size** | About 9.6 MB (local build). Smaller than most landing-page hero videos. |
+| **Engine** | Bundled custom WebKit by default. [Blood](docs/blood-browser.md) and [Chromium](docs/chromium-native.md) are optional per-tab engines. |
+| **Installers** | The disk image and installer contain the same browser and all three engines. |
 | **Telemetry** | 0 bytes. I'm the only user. I know what I clicked. I was there. |
 | **Built-in AI** | None. |
 | **Inactive profiles** | Pages start hibernating after 1 minute. Drafts, calls and downloads stay awake. |
-| **Background tabs** | 2 GB memory limit by default. The heaviest tabs sleep first, like at a party. |
+| **Background tabs** | Minimal RAM mode caps the shared budget at 768 MiB. |
 | **Generic element hiding off** | Saves about 18–19 MB per web process. Measured, not vibes. |
 | **Passwords** | Local AES-256-GCM vault. It doesn't sync to anyone's cloud. Not even mine. |
 | **Analytics stack** | A bathroom mirror. User looks tired, but engaged. Retention: 100%. |
@@ -58,15 +58,15 @@ Barc started with Kylmora's source code and full Git history, preserving the ori
 
 ## Download and install
 
-Download [Barc 0.0.26](https://github.com/mcgri/Barc/releases/tag/v0.0.26) for **Apple Silicon or Intel Macs running macOS 14 or later**.
+Download [Barc 0.0.27](https://github.com/mcgri/Barc/releases/tag/v0.0.27) for **Apple Silicon Macs running macOS 26.5 or later**.
 
 - Open the `.dmg` and drag Barc to Applications, or use the `.pkg` installer.
-- Version 0.0.26 is ad-hoc signed and **not notarized by Apple**. macOS may prevent first launch (Apple doesn't know me either); see [Apple's guidance](https://support.apple.com/en-us/102445).
+- Version 0.0.27 is ad-hoc signed and **not notarized by Apple**. macOS may prevent first launch (Apple doesn't know me either); see [Apple's guidance](https://support.apple.com/en-us/102445).
 - Browser profiles and migration data are not included. Import your own data after opening Barc.
 
 ## Build and run
 
-Requires macOS 14 or later and a Swift 6 toolchain.
+For a development build with system WebKit, use the Swift 6 toolchain.
 
 ```sh
 make bundle
@@ -79,13 +79,15 @@ The app is built at `build/Barc.app` with Barc's B ribbon icon and its own appli
 make test
 ```
 
-Local builds are ad-hoc signed. To create universal `.dmg` and `.pkg` installers locally:
+### Public release
+
+The public app targets Apple Silicon and macOS 26.5+. Build WebKit from [aa9b09cf67](https://github.com/WebKit/WebKit/tree/aa9b09cf670187495dc2426b0c06e5f3c86e52d7) with [the Barc patch](Tools/webkit-patches/barc-minimal-ram.patch) in the sibling barc-webkit checkout. Prepare [Blood](docs/blood-browser.md) and [Chromium](docs/chromium-native.md) before packaging.
 
 ```sh
-Tools/package-unsigned-release.sh 0.0.26
+Tools/package-custom-webkit-release.sh 0.0.27
 ```
 
-The output is in `build/release/`, with checksums and release notes. Version tags trigger the release workflow. It uses signed/notarized packaging when Barc's signing credentials are configured; otherwise it publishes installers explicitly marked as unnotarized.
+Verify the app, both installers and checksums before publishing. The release workflow checks the uploaded files. New Barc releases deliver bundled WebKit updates.
 
 ## Memory and sleeping profiles
 
@@ -125,7 +127,7 @@ Saved-account suggestions work on email-first and password login steps. Click th
 
 ## Release notes, but honest
 
-It's version 0.0.26. Let's manage expectations.
+It's version 0.0.27. Let's manage expectations.
 
 - **Passkeys:** not working in this private build yet. The current build does not have Apple's browser permission for iCloud passkeys or the iCloud Passwords extension.
 - **Notarization:** builds are ad-hoc signed, so macOS gives Barc a suspicious look on first launch.

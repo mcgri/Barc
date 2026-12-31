@@ -383,6 +383,18 @@ enum MainMenu {
                  #selector(BrowserWindowController.popOutWebPanel(_:)), "")
         ]
 
+        if BloodEngineAvailability.isEnabled {
+            items += [
+                .separator(),
+                item("Switch Tab to Blood Engine (Experimental)",
+                     #selector(BrowserWindowController.toggleBloodEngineForActiveTab(_:)), "")
+            ]
+        }
+
+        if ChromiumEngine.available {
+            items.append(item("Switch Tab to Chromium (Experimental)",
+                              #selector(BrowserWindowController.toggleChromiumForActiveTab(_:)), ""))
+        }
         return submenu("View", items)
     }
 

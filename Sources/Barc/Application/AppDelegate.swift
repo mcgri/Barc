@@ -179,6 +179,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: .bloodEngineSettingDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !Settings.shared.experimentalBloodEngineEnabled {
+                    for tab in self.session?.allTabs ?? [] where tab.usesBloodEngine {
+                        tab.switchToWebKitEngine()
+                    }
+                    Tab.resetBloodContinuity()
+                    BloodEngineService.persistent.shutdownImmediately()
+                    BloodEngineService.shared.shutdownImmediately()
+                }
+                self.rebuildMainMenu()
+            }
+        }
+
         // Web Applications (SSBs)
         WebAppManager.shared.session = session
         WebAppManager.shared.onOpenInBrowser = { [weak self] url in
@@ -238,12 +257,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
 
-        if Settings.shared.clearWebsiteDataOnQuit {
+        let clearOnQuit = Settings.shared.clearWebsiteDataOnQuit
+        if clearOnQuit || BloodEngineService.persistent.isRunning {
             isPerformingQuitCleanup = true
             let identities = session?.storedIdentities ?? [.standard]
             let allowlist = Settings.shared.websiteDataQuitAllowlist
             Task {
-                await WebsiteData.clearDataOnQuit(allowlist: allowlist, for: identities)
+                let blood = BloodEngineService.persistent
+                let succeeded: Bool
+                if clearOnQuit {
+                    blood.shutdownImmediately()
+                    succeeded = blood.discardAllRetainedContexts()
+                    await WebsiteData.clearDataOnQuit(allowlist: allowlist, for: identities)
+                } else {
+                    succeeded = await blood.flushPersistentProfiles()
+                }
+                if !succeeded {
+                    let alert = NSAlert()
+                    alert.messageText = clearOnQuit ? "Blood couldn’t clear website data" : "Blood couldn’t save website data"
+                    alert.informativeText = clearOnQuit
+                        ? "Saved Blood website data may still be on this Mac."
+                        : "Some sites may ask you to sign in again after restarting."
+                    alert.addButton(withTitle: "Quit Anyway")
+                    alert.addButton(withTitle: "Cancel")
+                    if alert.runModal() != .alertFirstButtonReturn {
+                        self.isPerformingQuitCleanup = false
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                }
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
@@ -259,6 +301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         RAMHistoryLog.shared.stop()
         #endif
         CrashReporter.markCleanExit()
+        ChromiumEngine.shutdownNative()
+        BloodEngineService.persistent.shutdownImmediately()
+        BloodEngineService.shared.shutdownImmediately()
         session?.saveNow()
         // A native messaging host is a program Barc started; quitting the
         // browser has to stop it too, or a password manager's helper outlives

@@ -64,6 +64,18 @@ RAM_LOG_DEFINE  := -Xswiftc -DBARC_LOCAL_RAM_LOG
 RAM_LOG_SCRATCH := --scratch-path .build-ramlog
 RAM_LOG_SUFFIX  := -ramlog
 endif
+# Optional experimental Blood Browser engine helper (Apple Silicon only).
+# Normal releases never set BLOOD_ENGINE and never bundle the helper binary.
+# Stage the verified v0.1.13 binary first with `./Tools/setup-blood-browser.sh`
+# then run `make bundle-blood` (or `make bundle BLOOD_ENGINE=1`).
+BLOOD_ENGINE          ?=
+BLOOD_BINARY          ?= _local/blood-browser/blood-browser
+BLOOD_EXPECTED_SHA256 := abc9d36c7c8b5c6660876173fe86840939603671f94dc669e919f367f98d4dc2
+ifneq ($(strip $(BLOOD_ENGINE)),)
+ifneq ($(findstring x86_64,$(ARCHS)),)
+$(error BLOOD_ENGINE is Apple Silicon (arm64) only: cannot combine with ARCHS=$(ARCHS))
+endif
+endif
 # For the installer package: a 'Developer ID Installer: You (TEAMID)'
 # identity, which is a separate certificate from the Application one. Left
 # empty, `make pkg` builds an unsigned package, which an MDM still installs.
@@ -78,7 +90,7 @@ PKG            := $(BUILD_DIR)/$(APP_NAME)$(PKG_SUFFIX).pkg
 # search automatically when only Command Line Tools are installed.
 TESTING_PLUGINS := $(shell xcode-select -p)/usr/lib/swift/host/plugins/testing
 
-.PHONY: all build rust-core bundle bundle-custom-webkit run test test-ramlog clean size measure notarize icon pkg
+.PHONY: all build rust-core bundle bundle-custom-webkit setup-blood bundle-blood run test test-ramlog clean size measure notarize icon pkg
 
 all: bundle
 
@@ -161,6 +173,27 @@ endif
 	@# In Resources, not MacOS: codesign treats anything in MacOS as nested code
 	@# that must carry its own signature, and a shell script cannot.
 	@codesign --force --sign "$(if $(strip $(DEV_ID)),$(DEV_ID),-)" "$(APP_BUNDLE)/Contents/MacOS/barc-control"
+ifneq ($(strip $(BLOOD_ENGINE)),)
+	@test -f "$(BLOOD_BINARY)" || { echo "error: BLOOD_BINARY not found at $(BLOOD_BINARY). Run ./Tools/setup-blood-browser.sh first." >&2; exit 1; }
+	@actual=$$(shasum -a 256 "$(BLOOD_BINARY)" | awk '{print $$1}'); \
+	if [ "$$actual" != "$(BLOOD_EXPECTED_SHA256)" ]; then \
+		echo "error: SHA-256 mismatch for $(BLOOD_BINARY) (expected $(BLOOD_EXPECTED_SHA256), got $$actual)" >&2; \
+		exit 1; \
+	fi
+	@cp "$(BLOOD_BINARY)" "$(APP_BUNDLE)/Contents/MacOS/barc-blood-engine"
+	@chmod 0755 "$(APP_BUNDLE)/Contents/MacOS/barc-blood-engine"
+	@if [ -n "$(strip $(DEV_ID))" ]; then \
+		codesign --force --sign "$(DEV_ID)" --identifier "$(BUNDLE_ID).blood-engine" --options runtime --timestamp "$(APP_BUNDLE)/Contents/MacOS/barc-blood-engine"; \
+	else \
+		codesign --force --sign - --identifier "$(BUNDLE_ID).blood-engine" "$(APP_BUNDLE)/Contents/MacOS/barc-blood-engine"; \
+	fi
+	@echo "bundled opt-in experimental blood engine helper"
+ifneq ($(strip $(BLOOD_NATIVE_BINARY)),)
+	@test -x "$(BLOOD_NATIVE_BINARY)"
+	@cp "$(BLOOD_NATIVE_BINARY)" "$(APP_BUNDLE)/Contents/MacOS/barc-blood-native-engine"
+	@codesign --force --sign "$(if $(strip $(DEV_ID)),$(DEV_ID),-)" --identifier "$(BUNDLE_ID).blood-native-engine" $(if $(strip $(DEV_ID)),--options runtime --timestamp) "$(APP_BUNDLE)/Contents/MacOS/barc-blood-native-engine"
+endif
+endif
 	@cp Tools/barc "$(APP_BUNDLE)/Contents/Resources/barc-cli" && chmod +x "$(APP_BUNDLE)/Contents/Resources/barc-cli"
 ifeq ($(strip $(DEV_ID)),)
 	@codesign --force --sign - --identifier "$(BUNDLE_ID)" \
@@ -179,6 +212,26 @@ endif
 bundle-custom-webkit: rust-core
 	@chmod +x Tools/bundle-custom-webkit.sh
 	@DEV_ID="$(DEV_ID)" PROVISIONING_PROFILE="$(PROVISIONING_PROFILE)" ./Tools/bundle-custom-webkit.sh "$(BUILD_DIR)/$(APP_NAME)-CustomWebKit.app"
+
+setup-blood:
+	@chmod +x Tools/setup-blood-browser.sh
+	@./Tools/setup-blood-browser.sh
+
+CHROMIUM_STAGE ?= $(HOME)/AgentWork/scratch/barc-native-chromium/staging
+BLOOD_WINDOW_HELPER ?= $(or $(wildcard _local/blood-native/barc-blood-persistent-engine),_local/blood-native/barc-blood-native-engine)
+
+.PHONY: bundle-native bundle-chromium
+bundle-native:
+	@$(MAKE) --no-print-directory bundle-chromium BLOOD_ENGINE=1 BLOOD_NATIVE_BINARY="$(BLOOD_WINDOW_HELPER)"
+
+bundle-chromium: bundle
+	@./Tools/chromium-native/bundle-chromium-native.sh --stage-dir "$(CHROMIUM_STAGE)" --app "$(APP_BUNDLE)" --app-name "$(APP_NAME)" --bundle-id "$(BUNDLE_ID)" --entitlements "$(ENTITLEMENTS)" $(if $(strip $(DEV_ID)),--dev-id "$(DEV_ID)")
+	@codesign --verify --strict --deep "$(APP_BUNDLE)"
+
+bundle-blood:
+	@$(MAKE) --no-print-directory bundle BLOOD_ENGINE=1 BLOOD_NATIVE_BINARY="$(BLOOD_WINDOW_HELPER)" APP_BUNDLE="$(BUILD_DIR)/$(APP_NAME)-Blood.app"
+	@codesign --verify --strict --deep "$(BUILD_DIR)/$(APP_NAME)-Blood.app"
+	@echo "verified opt-in Blood bundle at $(BUILD_DIR)/$(APP_NAME)-Blood.app"
 
 run: bundle
 	@open "$(APP_BUNDLE)"

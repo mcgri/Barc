@@ -17,16 +17,40 @@ app="$out/Barc.app"
 stem="Barc-$version-arm64"
 build_number="${BUILD_NUMBER:-$(( $(git rev-list --count HEAD 2>/dev/null || echo 303) + 1 ))}"
 
+# Package a tested combined app, or build one from the local framework tree.
 unset RAM_LOG
-VERSION="$version" BUILD_NUMBER="$build_number" \
-  ./Tools/bundle-custom-webkit.sh "$app"
+if [[ -n "${BARC_STAGED_APP:-}" ]]; then
+  test ! -e "$app"
+  codesign --verify --deep --strict "$BARC_STAGED_APP"
+  ditto --noextattr --norsrc "$BARC_STAGED_APP" "$app"
+else
+  BLOOD_ENGINE=1 BLOOD_NATIVE_BINARY="$PWD/_local/blood-native/barc-blood-persistent-engine" \
+    ./Tools/bundle-custom-webkit.sh "$app"
+  ./Tools/chromium-native/bundle-chromium-native.sh --stage-dir "$HOME/AgentWork/scratch/barc-native-chromium/staging" \
+    --app "$app" --app-name Barc --bundle-id io.github.mcgri.Barc --entitlements Resources/Barc.entitlements
+fi
+test -x "$app/Contents/MacOS/barc-blood-native-engine"
+test -d "$app/Contents/Frameworks/Chromium Embedded Framework.framework"
+test -f "$app/Contents/Frameworks/WebKit.framework/Versions/A/WebKit"
+otool -l "$app/Contents/MacOS/Barc" | grep -F 'DYLD_FRAMEWORK_PATH=@executable_path/../Frameworks' >/dev/null
+plist="$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $build_number" -c "Set :LSMinimumSystemVersion 26.5" "$plist"
+licenses="$app/Contents/Resources/LICENSES"
+blood="${BLOOD_SOURCE_DIR:-$HOME/AgentWork/scratch/barc-review/blood-browser-0.1.13}"
+cp "$blood/LICENSE" "$licenses/Blood.txt"
+cp "$blood/THIRD-PARTY.md" "$licenses/Blood-dependencies.md"
+cp "$blood/UNICODE-LICENSE.txt" "$licenses/Blood-Unicode.txt"
+cp "$HOME"/AgentWork/scratch/barc-native-chromium/cef/cef_binary_*/LICENSE.txt "$licenses/CEF.txt"
+cp ../barc-webkit/Source/WebCore/LICENSE-* ../barc-webkit/Source/WTF/LICENSE* "$licenses/"
+cp ../barc-webkit/Source/WebKitLegacy/LICENSE "$licenses/WebKitLegacy.txt"
+cp Tools/webkit-patches/barc-minimal-ram.patch "$licenses/"
+echo "WebKit aa9b09cf670187495dc2426b0c06e5f3c86e52d7 from https://github.com/WebKit/WebKit with the enclosed patch." > "$licenses/WebKit-source.txt"
+python3 Tools/prepare-custom-release.py "$app"
 
-# Ensure the local RAM history log is not present in the shipped binary.
 if grep -q "barc-local-ram-log" "$app/Contents/MacOS/Barc"; then
   echo "error: local RAM history log found in release binary; refusing to package." >&2
   exit 1
 fi
-
 echo "Verifying strict deep code signature..."
 codesign --verify --strict --deep "$app"
 python3 Tools/check-release-paths.py "$app"
@@ -56,15 +80,10 @@ Barc $version (Apple Silicon, Custom WebKit + RustCore)
 Requires macOS 26.5 or later on Apple Silicon (arm64).
 Drag Barc.app onto Applications, then open Barc from Applications.
 
-Includes:
-- Custom-compiled WebKit (WeakObjCPtr WKUserContentController leak fix,
-  200 ms libpas scavenger with 2 s deep sleep, 0-cap WebProcessCache,
-  1.15x x 1.35x GPU tile coverage, 8 MB IOSurfacePool cap, full GPUProcess
-  memory relief, 16 MB MemoryCache cap, NetworkProcess upload tracking).
-- Embedded RustCore (lock-free Brave adblock-rust at opt-level=3 in WebKit
-  NetworkProcess + LZ4 out-of-line interactionState and archive blobs).
+Custom WebKit is the default. Blood and Chromium are experimental per-tab options.
+Logins are separate for each engine. Keep the app and its frameworks together.
+The app is ad-hoc signed and unnotarized. The installer package is unsigned.
 
-This local build is ad-hoc signed, not Developer ID signed or notarized.
 INSTALL
 
 hdiutil create -ov -volname "Barc $version" -fs HFS+ -format UDZO -srcfolder "$stage" "$out/$stem.dmg"
